@@ -77,7 +77,7 @@ func run(logger *slog.Logger) error {
 		cooldown       = flag.Duration("reconcile-cooldown", 10*time.Second, "how soon after a run visitors may ask for another")
 		adminFlag      = flag.String("ledger-admin", "", "every ledger node's supervisor as id=url, comma separated; empty disables killing the leader")
 		faultCooldown  = flag.Duration("fault-cooldown", 30*time.Second, "how soon after one kill of the ledger leader visitors may make another")
-		siteURL        = flag.String("site", "", "the showcase site the panel links to")
+		siteURL        = flag.String("site", os.Getenv("SITE_URL"), "the showcase site the panel links to (default $SITE_URL)")
 		sessionLimit   = flag.Int("session-limit", 5, "sessions a client address may open per -session-window; 0 for no limit")
 		sessionWindow  = flag.Duration("session-window", 10*time.Minute, "the window of -session-limit")
 		ipHeader       = flag.String("client-ip-header", "", "the header a trusted proxy puts the client address in, such as X-Real-IP")
