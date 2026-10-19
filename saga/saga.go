@@ -133,9 +133,11 @@ type Config struct {
 	// status change that follows, "<kind>:ledger". An error it returns ends
 	// the attempt there, as a crash would. For tests.
 	Crash func(point, payment string) error
+	// Cleanup is what the scheduled cleanup removes.
+	Cleanup Cleanup
 }
 
-var DefaultConfig = Config{LedgerTimeout: 10 * time.Second, MaxAttempts: 200}
+var DefaultConfig = Config{LedgerTimeout: 10 * time.Second, MaxAttempts: 200, Cleanup: DefaultCleanup}
 
 // Saga starts workflows and runs their steps.
 type Saga struct {
@@ -193,7 +195,7 @@ func (s *Saga) StartRefund(ctx context.Context, tx pgx.Tx, p store.Payment) erro
 	return store.SetWorkflow(ctx, tx, p.ID, w.ID, true)
 }
 
-// Register registers every step on workers.
+// Register registers every step, and the scheduled cleanup, on workers.
 func (s *Saga) Register(workers *conveyor.Workers) error {
 	return errors.Join(
 		register[payOpen](s, workers, s.payOpen),
@@ -209,6 +211,7 @@ func (s *Saga) Register(workers *conveyor.Workers) error {
 		register[refComplete](s, workers, s.refComplete),
 		register[refAbort](s, workers, s.refAbort),
 		register[refRelease](s, workers, s.refRelease),
+		s.registerCleanup(workers, s.Cleanup),
 	)
 }
 

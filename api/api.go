@@ -29,6 +29,8 @@ import (
 	"github.com/Easlkad/settle/sandbox"
 	"github.com/Easlkad/settle/store"
 	"github.com/Easlkad/settle/webhook"
+	"github.com/Easlkad/throttle"
+	"github.com/Easlkad/throttle/throttlehttp"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -61,6 +63,11 @@ type Options struct {
 	// the payment's hold is placed, waiting for that up to FaultWait.
 	Faults    *fault.Ledger
 	FaultWait time.Duration
+	// SessionLimit limits opening sessions per client, keyed by ClientKey
+	// (default the peer address); nil for no limit. Without it one visitor
+	// could take every session the sandbox has.
+	SessionLimit throttle.Limiter
+	ClientKey    throttlehttp.KeyFunc
 }
 
 type server struct {
@@ -83,7 +90,7 @@ func New(sb *sandbox.Manager, logger *slog.Logger, o Options) http.Handler {
 			writeError(w, newError(http.StatusMethodNotAllowed, typeInvalidRequest, "method_not_allowed", r.Method+" is not allowed here"))
 		})
 	}
-	route("/v1/sessions", map[string]http.HandlerFunc{"POST": s.openSession})
+	route("/v1/sessions", map[string]http.HandlerFunc{"POST": s.limitSessions(s.openSession)})
 	route("/v1/session", map[string]http.HandlerFunc{"GET": s.auth(s.getSession)})
 	route("/v1/payments", map[string]http.HandlerFunc{"GET": s.auth(s.listPayments), "POST": s.auth(s.mutate(s.createPayment))})
 	route("/v1/payments/{id}", map[string]http.HandlerFunc{"GET": s.auth(s.getPayment)})
@@ -278,6 +285,23 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, *Error) {
 		return nil, errCardData
 	}
 	return body, nil
+}
+
+// limitSessions applies SessionLimit to next. A refusal says when to try
+// again in Retry-After, like every other limit of the API.
+func (s *server) limitSessions(next http.HandlerFunc) http.HandlerFunc {
+	if s.SessionLimit == nil {
+		return next
+	}
+	key := s.ClientKey
+	if key == nil {
+		key = throttlehttp.RemoteIP
+	}
+	denied := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, newError(http.StatusTooManyRequests, typeLimit, "session_rate_limited",
+			"too many sessions were opened from this address; keep using yours, or try again later"))
+	})
+	return throttlehttp.Middleware(s.SessionLimit, throttlehttp.WithKey(key), throttlehttp.WithDeniedHandler(denied))(next).ServeHTTP
 }
 
 func (s *server) openSession(w http.ResponseWriter, r *http.Request) {

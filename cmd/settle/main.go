@@ -7,6 +7,11 @@
 // naming the supervisor (quorum supervise) of each ledger node, visitors may
 // kill the ledger's leader in the middle of a payment.
 //
+// Opening sessions is limited per client address (-session-limit). Behind a
+// proxy, -client-ip-header and -trusted-proxies name where it puts the
+// visitor's address and the networks it is believed from; otherwise every
+// visitor would share the proxy's allowance.
+//
 // DATABASE_URL names the Postgres database (its search_path picks the
 // schema) and SETTLE_LEDGER_TOKEN is the token the ledger nodes require.
 // Migrations, settle's, conveyor's and relay's, run at start. The same
@@ -23,6 +28,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -43,6 +49,8 @@ import (
 	"github.com/Easlkad/settle/store"
 	"github.com/Easlkad/settle/web"
 	"github.com/Easlkad/settle/webhook"
+	"github.com/Easlkad/throttle"
+	"github.com/Easlkad/throttle/throttlehttp"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -65,15 +73,31 @@ func run(logger *slog.Logger) error {
 		workers        = flag.Int("workers", 16, "saga steps run at once")
 		hooksAddr      = flag.String("hooks-addr", "127.0.0.1:8091", "the sandbox webhook receiver's listen address; keep it loopback")
 		reconcileEvery = flag.Duration("reconcile", time.Minute, "how often the books are reconciled")
+		cleanupEvery   = flag.Duration("cleanup", 10*time.Minute, "how often finished sagas of closed sessions are deleted")
 		cooldown       = flag.Duration("reconcile-cooldown", 10*time.Second, "how soon after a run visitors may ask for another")
 		adminFlag      = flag.String("ledger-admin", "", "every ledger node's supervisor as id=url, comma separated; empty disables killing the leader")
 		faultCooldown  = flag.Duration("fault-cooldown", 30*time.Second, "how soon after one kill of the ledger leader visitors may make another")
 		siteURL        = flag.String("site", "", "the showcase site the panel links to")
+		sessionLimit   = flag.Int("session-limit", 5, "sessions a client address may open per -session-window; 0 for no limit")
+		sessionWindow  = flag.Duration("session-window", 10*time.Minute, "the window of -session-limit")
+		ipHeader       = flag.String("client-ip-header", "", "the header a trusted proxy puts the client address in, such as X-Real-IP")
+		trustedFlag    = flag.String("trusted-proxies", "", "networks whose -client-ip-header is believed, comma separated CIDRs")
 	)
 	flag.Parse()
 	nodes, err := parseNodes("ledger", *ledgerFlag)
 	if err != nil {
 		return err
+	}
+	var trusted []netip.Prefix
+	for _, s := range strings.FieldsFunc(*trustedFlag, func(r rune) bool { return r == ',' }) {
+		p, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil {
+			return fmt.Errorf("-trusted-proxies: %w", err)
+		}
+		trusted = append(trusted, p)
+	}
+	if *ipHeader != "" && len(trusted) == 0 {
+		return errors.New("-client-ip-header: has no effect without -trusted-proxies")
 	}
 	var admins map[raft.ID]string
 	if *adminFlag != "" {
@@ -161,7 +185,8 @@ func run(logger *slog.Logger) error {
 		}
 	}
 	go sb.Run(ctx, *sweepEvery)
-	if err = cc.UpsertPeriodic(ctx, reconcile.Periodic(saga.Queue, "@every "+reconcileEvery.String())); err != nil {
+	if err = errors.Join(cc.UpsertPeriodic(ctx, reconcile.Periodic(saga.Queue, "@every "+reconcileEvery.String())),
+		cc.UpsertPeriodic(ctx, saga.CleanupPeriodic("@every "+cleanupEvery.String()))); err != nil {
 		return err
 	}
 	go func() {
@@ -186,6 +211,12 @@ func run(logger *slog.Logger) error {
 	opts := api.Options{Saga: sg, Webhooks: hub, Reconciler: rec, ReconcileCooldown: *cooldown, FaultWait: 5 * time.Second}
 	if admins != nil {
 		opts.Faults = fault.New(lc, admins, os.Getenv("SETTLE_LEDGER_TOKEN"), *faultCooldown)
+	}
+	if *sessionLimit > 0 {
+		// A full bucket at first, refilled one session at a time over the window.
+		rate := throttle.Rate{N: *sessionLimit, Per: *sessionWindow}
+		opts.SessionLimit = throttle.NewMemory(throttle.TokenBucket{Capacity: *sessionLimit, Rate: rate})
+		opts.ClientKey = throttlehttp.ClientIP(*ipHeader, trusted...)
 	}
 	mux.Handle("/v1/", api.New(sb, logger, opts))
 	mux.Handle("/", web.New(logger, web.Options{Notice: api.Notice, Funds: sb.Funds, MerchantFunds: sb.MerchantFunds,

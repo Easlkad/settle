@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,8 @@ import (
 	"github.com/Easlkad/settle/payment"
 	"github.com/Easlkad/settle/sandbox"
 	"github.com/Easlkad/settle/store"
+	"github.com/Easlkad/throttle"
+	"github.com/Easlkad/throttle/throttlehttp"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -58,6 +61,11 @@ type env struct {
 
 func setup(t *testing.T, cfg sandbox.Config, saga *fakeSaga) *env {
 	t.Helper()
+	return setupWith(t, cfg, saga, api.Options{})
+}
+
+func setupWith(t *testing.T, cfg sandbox.Config, saga *fakeSaga, opts api.Options) *env {
+	t.Helper()
 	pool := testdb.New(t, store.Migrate)
 	c := ledgertest.Start(t, 3)
 	lc := ledger.New(c.Nodes, ledgertest.Token, 4)
@@ -71,7 +79,8 @@ func setup(t *testing.T, cfg sandbox.Config, saga *fakeSaga) *env {
 	if saga != nil {
 		s = saga
 	}
-	srv := httptest.NewServer(api.New(sb, logger, api.Options{Saga: s}))
+	opts.Saga = s
+	srv := httptest.NewServer(api.New(sb, logger, opts))
 	t.Cleanup(srv.Close)
 	return &env{t: t, url: srv.URL, sb: sb, st: st, ledger: lc, saga: saga}
 }
@@ -533,4 +542,38 @@ func TestSessionsClose(t *testing.T) {
 	if sums.Accounts != 2 || sums.DebitsPosted != sums.CreditsPosted || ledger.Balance(bank[0]) != 0 {
 		t.Fatalf("ledger after sweep: %+v, bank %+v", sums, bank[0])
 	}
+}
+
+func TestSessionRateLimit(t *testing.T) {
+	limit := throttle.NewMemory(throttle.TokenBucket{Capacity: 2, Rate: throttle.Rate{N: 2, Per: time.Minute}})
+	e := setupWith(t, testConfig(), nil, api.Options{SessionLimit: limit,
+		ClientKey: throttlehttp.ClientIP("X-Real-IP", netip.MustParsePrefix("127.0.0.0/8"))})
+	open := func(ip string) response {
+		req, _ := http.NewRequest("POST", e.url+"/v1/sessions", nil)
+		req.Header.Set("X-Real-IP", ip)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return response{res.StatusCode, res.Header, b}
+	}
+	for _, ip := range []string{"192.0.2.1", "192.0.2.1", "192.0.2.2"} {
+		e.want(open(ip), http.StatusCreated, "")
+	}
+	r := open("192.0.2.1")
+	e.want(r, http.StatusTooManyRequests, "session_rate_limited")
+	if r.header.Get("Retry-After") != "30" || r.header.Get("RateLimit-Limit") != "2" {
+		t.Errorf("429 headers: %v", r.header)
+	}
+	var n int
+	if err := e.st.Pool().QueryRow(context.Background(), "SELECT count(*) FROM settle_sessions").Scan(&n); err != nil || n != 3 {
+		t.Errorf("%d sessions (%v), want 3: a refused request opens none", n, err)
+	}
+	// Another address still has its own allowance, and the limit is only on
+	// opening: the refused address's sessions keep working.
+	e.want(open("192.0.2.2"), http.StatusCreated, "")
+	key := open("192.0.2.3").json(t)["api_key"].(string)
+	e.want(e.do("GET", "/v1/session", key, "", ""), http.StatusOK, "")
 }

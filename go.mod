@@ -8,6 +8,7 @@ require (
 	conveyor v0.0.0
 	github.com/Easlkad/quorum v0.0.0
 	github.com/Easlkad/relay v0.0.0
+	github.com/Easlkad/throttle v0.0.0
 	github.com/jackc/pgx/v5 v5.11.0
 )
 
@@ -34,3 +35,5 @@ replace github.com/Easlkad/quorum => ../quorum
 replace conveyor => ../conveyor
 
 replace github.com/Easlkad/relay => ../relay
+
+replace github.com/Easlkad/throttle => ../throttle

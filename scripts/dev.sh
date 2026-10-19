@@ -32,7 +32,8 @@ for id in 1 2 3; do
 done
 "$bin/settle$exe" -addr 127.0.0.1:8089 -ledger "$peers" \
   -ledger-admin "1=http://127.0.0.1:7401,2=http://127.0.0.1:7402,3=http://127.0.0.1:7403" \
-  -reconcile-cooldown "${RECONCILE_COOLDOWN:-10s}" -fault-cooldown "${FAULT_COOLDOWN:-30s}" 2>"$data/settle.log" &
+  -reconcile-cooldown "${RECONCILE_COOLDOWN:-10s}" -fault-cooldown "${FAULT_COOLDOWN:-30s}" \
+  -session-limit "${SESSION_LIMIT:-5}" 2>"$data/settle.log" &
 pids+=($!)
 echo "settle on http://localhost:8089, logs in $data"
 wait
