@@ -55,7 +55,7 @@ func read(t *testing.T, cl *ledger.Client, ids ...string) []ledger.Account {
 func TestPaymentsSurviveLeaderStops(t *testing.T) {
 	const (
 		workers = 6
-		funds   = 10_000
+		funds   = 1_000_000 // more than any run spends
 	)
 	c := ledgertest.Start(t, 3)
 	cl := ledger.New(c.Nodes, ledgertest.Token, 4)
