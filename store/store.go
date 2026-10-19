@@ -55,6 +55,15 @@ type Session struct {
 	// receiver answers.
 	WebhookEndpointID *int64
 	WebhookMode       string
+	// Platform and Reference name a platform's session; both are empty for
+	// a visitor's.
+	Platform  string
+	Reference string
+	// What the session started with, in minor units, and how many payments
+	// it may make.
+	Funds         int64
+	MerchantFunds int64
+	MaxPayments   int
 }
 
 // Webhook receiver modes.
@@ -173,33 +182,91 @@ func notFound(err error) error {
 
 // Sessions
 
-// CreateSession records a session in the opening state, unless max
-// sessions exist already, expired ones not yet removed included.
-func (s *Store) CreateSession(ctx context.Context, id string, keyHash []byte, ttl time.Duration, max int) (Session, error) {
+// NewSession is a session to record: a visitor's has a KeyHash, a
+// platform's a Platform and Reference instead.
+type NewSession struct {
+	ID            string
+	KeyHash       []byte
+	Platform      string
+	Reference     string
+	TTL           time.Duration
+	Funds         int64
+	MerchantFunds int64
+	MaxPayments   int
+}
+
+// CreateSession records a visitor's session in the opening state, unless
+// max visitor sessions exist already, expired ones not yet removed
+// included.
+func (s *Store) CreateSession(ctx context.Context, ns NewSession, max int) (Session, error) {
 	var sess Session
 	err := s.Tx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(58201377413)`); err != nil {
 			return err
 		}
 		var n int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM settle_sessions`).Scan(&n); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM settle_sessions WHERE platform IS NULL`).Scan(&n); err != nil {
 			return err
 		}
 		if n >= max {
 			return ErrSandboxFull
 		}
 		var err error
-		sess, err = scanSession(tx.QueryRow(ctx, `INSERT INTO settle_sessions (id, key_hash, expires_at) VALUES ($1, $2, now() + $3::interval)
-			RETURNING `+sessionColumns, id, keyHash, ttl))
+		sess, err = insertSession(ctx, tx, ns)
 		return err
 	})
 	return sess, err
 }
 
-// SetWebhookEndpoint records an opening session's endpoint at relay.
-func (s *Store) SetWebhookEndpoint(ctx context.Context, id string, endpointID int64) error {
-	_, err := s.pool.Exec(ctx, `UPDATE settle_sessions SET webhook_endpoint_id = $2 WHERE id = $1`, id, endpointID)
-	return err
+// CreatePlatformSession records a platform's session for a reference in
+// the opening state and reports true, or returns the session the reference
+// has already, in whatever state, and false. A new one is refused while
+// max of the platform's sessions exist.
+func (s *Store) CreatePlatformSession(ctx context.Context, ns NewSession, max int) (Session, bool, error) {
+	var (
+		sess    Session
+		created bool
+	)
+	err := s.Tx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(58201377413)`); err != nil {
+			return err
+		}
+		var err error
+		sess, err = scanSession(tx.QueryRow(ctx, `SELECT `+sessionColumns+` FROM settle_sessions WHERE platform = $1 AND reference = $2`,
+			ns.Platform, ns.Reference))
+		if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		var n int
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM settle_sessions WHERE platform = $1`, ns.Platform).Scan(&n); err != nil {
+			return err
+		}
+		if n >= max {
+			return ErrSandboxFull
+		}
+		sess, err = insertSession(ctx, tx, ns)
+		created = err == nil
+		return err
+	})
+	return sess, created, err
+}
+
+func insertSession(ctx context.Context, tx pgx.Tx, ns NewSession) (Session, error) {
+	var platform, reference *string
+	if ns.Platform != "" {
+		platform, reference = &ns.Platform, &ns.Reference
+	}
+	return scanSession(tx.QueryRow(ctx, `INSERT INTO settle_sessions (id, key_hash, platform, reference, funds, merchant_funds, max_payments, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, now() + $8::interval) RETURNING `+sessionColumns,
+		ns.ID, ns.KeyHash, platform, reference, ns.Funds, ns.MerchantFunds, ns.MaxPayments, ns.TTL))
+}
+
+// SetWebhookEndpoint records an opening session's endpoint at relay unless
+// it has one already, and reports whether it did.
+func (s *Store) SetWebhookEndpoint(ctx context.Context, id string, endpointID int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE settle_sessions SET webhook_endpoint_id = $2 WHERE id = $1 AND webhook_endpoint_id IS NULL`,
+		id, endpointID)
+	return err == nil && tag.RowsAffected() == 1, err
 }
 
 // SetWebhookMode sets how the session's receiver answers.
@@ -208,20 +275,23 @@ func SetWebhookMode(ctx context.Context, db DB, id, mode string) error {
 	return err
 }
 
-// ActivateSession marks an opening session active.
+// ActivateSession marks an opening session active; one active already is
+// fine.
 func (s *Store) ActivateSession(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE settle_sessions SET state = 'active' WHERE id = $1 AND state = 'opening'`, id)
+	tag, err := s.pool.Exec(ctx, `UPDATE settle_sessions SET state = 'active' WHERE id = $1 AND state <> 'closing'`, id)
 	if err == nil && tag.RowsAffected() == 0 {
 		err = ErrNotFound
 	}
 	return err
 }
 
-const sessionColumns = `id, state, payments, created_at, expires_at, webhook_endpoint_id, webhook_mode`
+const sessionColumns = `id, state, payments, created_at, expires_at, webhook_endpoint_id, webhook_mode,
+	coalesce(platform, ''), coalesce(reference, ''), funds, merchant_funds, max_payments`
 
 func scanSession(row pgx.Row) (Session, error) {
 	var sess Session
-	err := row.Scan(&sess.ID, &sess.State, &sess.Payments, &sess.CreatedAt, &sess.ExpiresAt, &sess.WebhookEndpointID, &sess.WebhookMode)
+	err := row.Scan(&sess.ID, &sess.State, &sess.Payments, &sess.CreatedAt, &sess.ExpiresAt, &sess.WebhookEndpointID, &sess.WebhookMode,
+		&sess.Platform, &sess.Reference, &sess.Funds, &sess.MerchantFunds, &sess.MaxPayments)
 	return sess, notFound(err)
 }
 
@@ -333,9 +403,9 @@ func scanPayment(row pgx.Row) (Payment, error) {
 }
 
 // CreatePayment records a payment awaiting confirmation, counting it
-// against the session's limit of max.
-func CreatePayment(ctx context.Context, tx pgx.Tx, sessionID string, amount int64, scenario payment.Scenario, description *string, max int) (Payment, error) {
-	tag, err := tx.Exec(ctx, `UPDATE settle_sessions SET payments = payments + 1 WHERE id = $1 AND payments < $2`, sessionID, max)
+// against the session's limit.
+func CreatePayment(ctx context.Context, tx pgx.Tx, sessionID string, amount int64, scenario payment.Scenario, description *string) (Payment, error) {
+	tag, err := tx.Exec(ctx, `UPDATE settle_sessions SET payments = payments + 1 WHERE id = $1 AND payments < max_payments`, sessionID)
 	if err != nil {
 		return Payment{}, err
 	}

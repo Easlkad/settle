@@ -110,6 +110,8 @@ type env struct {
 	url     string
 	hooks   string
 	logger  *slog.Logger
+	// platform is rush, a platform with a receiver of its own.
+	platform *platformReceiver
 
 	mu       sync.Mutex
 	sessions []string
@@ -157,6 +159,9 @@ func setup(t *testing.T, cfg sandbox.Config) *env {
 	hubDone := make(chan struct{})
 	go func() { e.hub.Run(ctx); close(hubDone) }()
 	t.Cleanup(func() { cancel(); <-hubDone })
+	e.platform = newPlatformReceiver(t)
+	e.sb.Platforms = []sandbox.Platform{{Name: "rush", KeyHash: sandbox.HashKey(e.platform.key), WebhookURL: e.platform.url}}
+	e.hub.Platforms = map[string]string{"rush": e.platform.url}
 	e.rec = reconcile.New(e.sb, e.hub, e.logger)
 
 	if e.enqueue, err = conveyor.NewClient(e.pool, nil, conveyor.Config{Logger: e.logger}); err != nil {

@@ -169,3 +169,21 @@ func luhn(digits []byte) bool {
 	}
 	return sum%10 == 0
 }
+
+// parseReference reads a platform's session request: its reference, 1 to
+// 64 letters, digits and _.:- (the sale it is for, say).
+func parseReference(body []byte) (string, *Error) {
+	fields, e := parseObject(body, "reference")
+	if e != nil {
+		return "", e
+	}
+	var ref string
+	if raw := fields["reference"]; isNull(raw) {
+		return "", paramError("missing_param", "reference", "reference is required: what this session is for, such as a sale")
+	} else if json.Unmarshal(raw, &ref) != nil || ref == "" || len(ref) > 64 || strings.IndexFunc(ref, func(r rune) bool {
+		return !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || strings.ContainsRune("_.:-", r))
+	}) >= 0 {
+		return "", paramError("invalid_param", "reference", "reference must be 1 to 64 letters, digits and _.:-")
+	}
+	return ref, nil
+}

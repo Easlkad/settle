@@ -64,7 +64,8 @@ func setup(t *testing.T, cfg sandbox.Config, saga *fakeSaga) *env {
 	return setupWith(t, cfg, saga, api.Options{})
 }
 
-func setupWith(t *testing.T, cfg sandbox.Config, saga *fakeSaga, opts api.Options) *env {
+// prep, if given, readies the sandbox before the API serves it.
+func setupWith(t *testing.T, cfg sandbox.Config, saga *fakeSaga, opts api.Options, prep ...func(*sandbox.Manager)) *env {
 	t.Helper()
 	pool := testdb.New(t, store.Migrate)
 	c := ledgertest.Start(t, 3)
@@ -72,6 +73,9 @@ func setupWith(t *testing.T, cfg sandbox.Config, saga *fakeSaga, opts api.Option
 	st := store.New(pool)
 	logger := slog.New(slog.DiscardHandler)
 	sb := sandbox.New(st, lc, cfg, logger)
+	for _, f := range prep {
+		f(sb)
+	}
 	if err := sb.Setup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +504,8 @@ func TestSessionsClose(t *testing.T) {
 	e.do("POST", "/v1/payments", idle, "", `{"amount":10}`)
 	pid := e.do("POST", "/v1/payments", busy, "", `{"amount":10,"confirm":true}`).json(t)["id"].(string)
 	// A session whose ledger accounts were never made.
-	if _, err := e.st.CreateSession(ctx, "ses_stuck", sandbox.HashKey(sandbox.NewKey()), time.Hour, 10); err != nil {
+	if _, err := e.st.CreateSession(ctx, store.NewSession{ID: "ses_stuck", KeyHash: sandbox.HashKey(sandbox.NewKey()), TTL: time.Hour,
+		Funds: 1, MaxPayments: 1}, 10); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.st.Pool().Exec(ctx, `UPDATE settle_sessions SET expires_at = now() - interval '1 second',

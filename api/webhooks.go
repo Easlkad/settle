@@ -65,6 +65,10 @@ func (s *server) setReceiver(ctx context.Context, tx pgx.Tx, sess store.Session,
 	if e != nil {
 		return 0, nil, e
 	}
+	if sess.Platform != "" {
+		return 0, nil, newError(http.StatusConflict, typeConflict, "receiver_not_hosted",
+			"this session's webhooks go to its platform's own receiver, not settle's")
+	}
 	var mode string
 	if raw := fields["mode"]; isNull(raw) || json.Unmarshal(raw, &mode) != nil || !slices.Contains(receiverModes, mode) {
 		return 0, nil, paramError("invalid_param", "mode", "mode must be ok (answer 200), fail (answer 500) or hang (process, never answer)")

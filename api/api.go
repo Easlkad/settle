@@ -91,6 +91,7 @@ func New(sb *sandbox.Manager, logger *slog.Logger, o Options) http.Handler {
 		})
 	}
 	route("/v1/sessions", map[string]http.HandlerFunc{"POST": s.limitSessions(s.openSession)})
+	route("/v1/platform/sessions", map[string]http.HandlerFunc{"POST": s.platformAuth(s.openPlatformSession)})
 	route("/v1/session", map[string]http.HandlerFunc{"GET": s.auth(s.getSession)})
 	route("/v1/payments", map[string]http.HandlerFunc{"GET": s.auth(s.listPayments), "POST": s.auth(s.mutate(s.createPayment))})
 	route("/v1/payments/{id}", map[string]http.HandlerFunc{"GET": s.auth(s.getPayment)})
@@ -137,14 +138,42 @@ func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		invalid := newError(http.StatusUnauthorized, typeAuthentication, "invalid_api_key", "this API key is not valid")
-		if !sandbox.ValidKey(key) {
+		var (
+			sess store.Session
+			err  error
+		)
+		switch named := r.Header.Get(SessionHeader); {
+		case sandbox.ValidPlatformKey(key):
+			p, ok := s.sandbox.PlatformByKey(key)
+			if !ok {
+				writeError(w, invalid)
+				return
+			}
+			if named == "" {
+				writeError(w, newError(http.StatusBadRequest, typeInvalidRequest, "missing_session_header",
+					"a platform key acts on one of its sessions: name it in the "+SessionHeader+" header"))
+				return
+			}
+			if sess, err = s.store.Session(r.Context(), named); err == nil && sess.Platform != p.Name {
+				err = store.ErrNotFound
+			}
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, newError(http.StatusNotFound, typeNotFound, "session_not_found", "this platform has no such session"))
+				return
+			}
+		case !sandbox.ValidKey(key):
 			writeError(w, invalid)
 			return
-		}
-		sess, err := s.store.SessionByKey(r.Context(), sandbox.HashKey(key))
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, invalid)
+		case named != "":
+			writeError(w, newError(http.StatusBadRequest, typeInvalidRequest, "session_header_not_allowed",
+				"a session key acts on its own session; "+SessionHeader+" is for platform keys"))
 			return
+		default:
+			sess, err = s.store.SessionByKey(r.Context(), sandbox.HashKey(key))
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, invalid)
+				return
+			}
 		}
 		if err != nil {
 			s.internal(w, r, err)
@@ -161,6 +190,31 @@ func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
 
 var errSessionExpired = newError(http.StatusUnauthorized, typeAuthentication, "session_expired",
 	"this sandbox session has ended; open a new one")
+
+// SessionHeader names the session a platform key acts on.
+const SessionHeader = "Settle-Session"
+
+type platformKey struct{}
+
+// platformAuth admits a platform's key alone, for the routes that are not
+// about one of its sessions.
+func (s *server) platformAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="settle platforms"`)
+		key, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		p, ok := sandbox.Platform{}, sandbox.ValidPlatformKey(key)
+		if ok {
+			p, ok = s.sandbox.PlatformByKey(key)
+		}
+		if !ok {
+			writeError(w, newError(http.StatusUnauthorized, typeAuthentication, "invalid_platform_key",
+				"send a platform key as Authorization: Bearer "+sandbox.PlatformKeyPrefix+"..."))
+			return
+		}
+		w.Header().Del("WWW-Authenticate")
+		next(w, r.WithContext(context.WithValue(r.Context(), platformKey{}, p)))
+	}
+}
 
 // Mutations and idempotency
 
@@ -265,13 +319,23 @@ type sessionView struct {
 	MerchantFunds int64     `json:"merchant_starting_funds"`
 	FeePercent    int64     `json:"fee_percent"`
 	WebhookMode   string    `json:"webhook_receiver_mode,omitempty"`
-	Notice        string    `json:"notice"`
+	// A platform's session names its platform and reference. Opening it
+	// shows its webhook endpoint too, with the secret to verify with.
+	Platform  string            `json:"platform,omitempty"`
+	Reference string            `json:"reference,omitempty"`
+	Webhook   *webhook.Endpoint `json:"webhook,omitempty"`
+	Notice    string            `json:"notice"`
 }
 
 func (s *server) sessionView(sess store.Session) sessionView {
-	return sessionView{ID: sess.ID, ExpiresAt: sess.ExpiresAt, PaymentsUsed: sess.Payments, PaymentsLimit: s.sandbox.MaxPayments,
-		Unit: payment.Unit, StartingFunds: s.sandbox.Funds, MerchantFunds: s.sandbox.MerchantFunds, FeePercent: payment.FeePercent,
-		WebhookMode: sess.WebhookMode, Notice: Notice}
+	v := sessionView{ID: sess.ID, ExpiresAt: sess.ExpiresAt, PaymentsUsed: sess.Payments, PaymentsLimit: sess.MaxPayments,
+		Unit: payment.Unit, StartingFunds: sess.Funds, MerchantFunds: sess.MerchantFunds, FeePercent: payment.FeePercent,
+		WebhookMode: sess.WebhookMode, Platform: sess.Platform, Reference: sess.Reference, Notice: Notice}
+	if sess.Platform != "" {
+		// Its receiver is the platform's, not settle's.
+		v.WebhookMode = ""
+	}
+	return v
 }
 
 // readBody reads a request's body, refusing one too large or carrying
@@ -332,6 +396,56 @@ func (s *server) openSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, v)
 }
 
+// openPlatformSession opens the platform's session for a reference, or
+// shows the one it has: 201 when opened, 200 when it was there. A session
+// left opening by a failed call is finished, so the call may be repeated
+// until it succeeds; one that has ended answers 409.
+func (s *server) openPlatformSession(w http.ResponseWriter, r *http.Request) {
+	body, e := readBody(w, r)
+	if e != nil {
+		writeError(w, e)
+		return
+	}
+	ref, e := parseReference(body)
+	if e != nil {
+		writeError(w, e)
+		return
+	}
+	p := r.Context().Value(platformKey{}).(sandbox.Platform)
+	sess, created, err := s.sandbox.OpenPlatform(r.Context(), p, ref)
+	switch {
+	case errors.Is(err, sandbox.ErrSessionEnded):
+		writeError(w, newError(http.StatusConflict, typeConflict, "session_ended",
+			"the session for this reference has ended; use a new reference"))
+		return
+	case errors.Is(err, store.ErrSandboxFull):
+		writeError(w, newError(http.StatusServiceUnavailable, typeLimit, "platform_sessions_full",
+			"this platform has all the sessions it may at once; wait for one to end"))
+		return
+	case errors.Is(err, sandbox.ErrLedger):
+		s.logger.Warn("open platform session", "err", err)
+		writeError(w, errLedgerUnavailable)
+		return
+	case err != nil:
+		s.internal(w, r, err)
+		return
+	}
+	v := s.sessionView(sess)
+	if s.Webhooks != nil && sess.WebhookEndpointID != nil {
+		ep, err := s.Webhooks.Endpoint(r.Context(), *sess.WebhookEndpointID)
+		if err != nil {
+			s.internal(w, r, err)
+			return
+		}
+		v.Webhook = &ep
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, v)
+}
+
 func (s *server) getSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.sessionView(sessionOf(r)))
 }
@@ -359,10 +473,10 @@ func (s *server) createPayment(ctx context.Context, tx pgx.Tx, sess store.Sessio
 	if e != nil {
 		return 0, nil, e
 	}
-	p, err := store.CreatePayment(ctx, tx, sess.ID, req.Amount, req.Scenario, req.Description, s.sandbox.MaxPayments)
+	p, err := store.CreatePayment(ctx, tx, sess.ID, req.Amount, req.Scenario, req.Description)
 	if errors.Is(err, store.ErrPaymentLimit) {
 		return 0, nil, newError(http.StatusForbidden, typeLimit, "session_payment_limit",
-			"this session has made all "+strconv.Itoa(s.sandbox.MaxPayments)+" payments it may; open a new session")
+			"this session has made all "+strconv.Itoa(sess.MaxPayments)+" payments it may; open a new session")
 	}
 	if err != nil {
 		return 0, nil, err

@@ -92,7 +92,7 @@ func TestReconcileFixes(t *testing.T) {
 	e.write(ledger.NewAccount(ghost+":customer", ledger.DebitsMustNotExceedCredits),
 		ledger.NewTransfer(ghost+":fund", sandbox.BankAccount, ghost+":customer", 777, 0, "funds"),
 		ledger.NewTransfer(ghost+":pay_x:hold", ghost+":customer", sandbox.BankAccount, 100, ledger.Pending, "hold"))
-	if _, err := e.hub.Open(ctx, ghost); err != nil {
+	if _, err := e.hub.Open(ctx, store.Session{ID: ghost}); err != nil {
 		t.Fatal(err)
 	}
 

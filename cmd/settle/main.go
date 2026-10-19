@@ -12,6 +12,11 @@
 // visitor's address and the networks it is believed from; otherwise every
 // visitor would share the proxy's allowance.
 //
+// Platforms, merchants such as rush that sell with settle all the time,
+// are named by -platform with their webhook receivers; each one's key is
+// in $SETTLE_PLATFORM_KEY_<NAME>. A platform opens a session per sale with
+// POST /v1/platform/sessions, outside the visitors' limits.
+//
 // DATABASE_URL names the Postgres database (its search_path picks the
 // schema) and SETTLE_LEDGER_TOKEN is the token the ledger nodes require.
 // Migrations, settle's, conveyor's and relay's, run at start. The same
@@ -29,6 +34,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -82,9 +88,17 @@ func run(logger *slog.Logger) error {
 		sessionWindow  = flag.Duration("session-window", 10*time.Minute, "the window of -session-limit")
 		ipHeader       = flag.String("client-ip-header", "", "the header a trusted proxy puts the client address in, such as X-Real-IP")
 		trustedFlag    = flag.String("trusted-proxies", "", "networks whose -client-ip-header is believed, comma separated CIDRs")
+		platformFlag   = flag.String("platform", "", "platforms as name=webhook receiver URL, comma separated; each one's key is in $SETTLE_PLATFORM_KEY_<NAME>")
+		platformTTL    = flag.Duration("platform-ttl", sandbox.DefaultPlatformConfig.TTL, "how long a platform's session lasts")
+		platformMax    = flag.Int("platform-sessions", sandbox.DefaultPlatformConfig.MaxSessions, "sessions each platform may have at once")
+		platformPays   = flag.Int("platform-payments", sandbox.DefaultPlatformConfig.MaxPayments, "payments a platform's session may make")
 	)
 	flag.Parse()
 	nodes, err := parseNodes("ledger", *ledgerFlag)
+	if err != nil {
+		return err
+	}
+	platforms, err := parsePlatforms(*platformFlag)
 	if err != nil {
 		return err
 	}
@@ -130,6 +144,8 @@ func run(logger *slog.Logger) error {
 	st := store.New(pool)
 	lc := ledger.New(nodes, os.Getenv("SETTLE_LEDGER_TOKEN"), *sessions)
 	sb := sandbox.New(st, lc, sandbox.DefaultConfig, logger)
+	sb.Platforms = platforms
+	sb.Platform.TTL, sb.Platform.MaxSessions, sb.Platform.MaxPayments = *platformTTL, *platformMax, *platformPays
 
 	bankLn, err := net.Listen("tcp", *bankAddr)
 	if err != nil {
@@ -152,6 +168,11 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	st.Outbox, sb.Webhooks = hub.Publish, hub
+	// A platform's sessions deliver to the platform's receiver instead.
+	hub.Platforms = map[string]string{}
+	for _, p := range platforms {
+		hub.Platforms[p.Name] = p.WebhookURL
+	}
 	hooksSrv := &http.Server{Handler: hub.Receiver(logger).Handler(), ReadHeaderTimeout: 5 * time.Second}
 	go hooksSrv.Serve(hooksLn)
 	defer hooksSrv.Close()
@@ -264,4 +285,33 @@ func parseNodes(flagName, s string) (map[raft.ID]string, error) {
 		nodes[raft.ID(id)] = url
 	}
 	return nodes, nil
+}
+
+// parsePlatforms reads -platform, taking each platform's key from the
+// environment so that it never shows in a process list.
+func parsePlatforms(s string) ([]sandbox.Platform, error) {
+	var out []sandbox.Platform
+	for item := range strings.SplitSeq(s, ",") {
+		if item = strings.TrimSpace(item); item == "" {
+			continue
+		}
+		name, hook, ok := strings.Cut(item, "=")
+		u, err := url.Parse(hook)
+		if !ok || name == "" || strings.IndexFunc(name, func(r rune) bool { return !('a' <= r && r <= 'z') }) >= 0 ||
+			err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" || strings.HasSuffix(hook, "/") {
+			return nil, fmt.Errorf("-platform: want name=http(s)://receiver (lowercase name, no trailing slash), got %q", item)
+		}
+		for _, p := range out {
+			if p.Name == name {
+				return nil, fmt.Errorf("-platform: %s given twice", name)
+			}
+		}
+		env := "SETTLE_PLATFORM_KEY_" + strings.ToUpper(name)
+		key := os.Getenv(env)
+		if !sandbox.ValidPlatformKey(key) {
+			return nil, fmt.Errorf("-platform %s: $%s must be %s followed by 32 letters and digits", name, env, sandbox.PlatformKeyPrefix)
+		}
+		out = append(out, sandbox.Platform{Name: name, KeyHash: sandbox.HashKey(key), WebhookURL: hook})
+	}
+	return out, nil
 }

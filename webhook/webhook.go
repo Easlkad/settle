@@ -12,6 +12,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Easlkad/relay/delivery"
@@ -56,6 +58,9 @@ type Hub struct {
 	relay    *rstore.Store
 	pool     *pgxpool.Pool
 	receiver string
+	// Platforms maps a platform's name to its receiver: a platform's
+	// sessions deliver there, not to settle's own receiver.
+	Platforms map[string]string
 }
 
 // Migrate creates relay's tables; conveyor's must exist already.
@@ -78,12 +83,40 @@ func New(pool *pgxpool.Pool, receiverURL string, cfg delivery.Config) (*Hub, err
 // Run delivers until ctx ends.
 func (h *Hub) Run(ctx context.Context) error { return h.engine.Run(ctx) }
 
-// EndpointURL is where a session's events are delivered.
-func (h *Hub) EndpointURL(sessionID string) string { return h.receiver + "/hooks/" + sessionID }
+// EndpointURL is where a session's events are delivered: settle's own
+// receiver for a visitor's session, the platform's for a platform's, with
+// the session's ID last.
+func (h *Hub) EndpointURL(sess store.Session) (string, error) {
+	if sess.Platform == "" {
+		return h.receiver + "/hooks/" + sess.ID, nil
+	}
+	base, ok := h.Platforms[sess.Platform]
+	if !ok {
+		return "", fmt.Errorf("webhook: platform %q has no receiver", sess.Platform)
+	}
+	return base + "/" + sess.ID, nil
+}
+
+// SessionOf names the session an endpoint URL was made for, if any.
+func (h *Hub) SessionOf(url string) (string, bool) {
+	if id, ok := strings.CutPrefix(url, h.receiver+"/hooks/"); ok {
+		return id, true
+	}
+	for _, base := range h.Platforms {
+		if id, ok := strings.CutPrefix(url, base+"/"); ok {
+			return id, true
+		}
+	}
+	return "", false
+}
 
 // Open gives a session its endpoint, subscribed to every event type.
-func (h *Hub) Open(ctx context.Context, sessionID string) (int64, error) {
-	ep, err := h.relay.CreateEndpoint(ctx, h.EndpointURL(sessionID), store.EventTypes)
+func (h *Hub) Open(ctx context.Context, sess store.Session) (int64, error) {
+	url, err := h.EndpointURL(sess)
+	if err != nil {
+		return 0, err
+	}
+	ep, err := h.relay.CreateEndpoint(ctx, url, store.EventTypes)
 	if err != nil {
 		return 0, err
 	}

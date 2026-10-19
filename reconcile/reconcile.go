@@ -134,7 +134,8 @@ func (r *Report) add(f Finding) { r.Findings = append(r.Findings, f) }
 type Endpoints interface {
 	Endpoints(ctx context.Context) (map[int64]string, error)
 	Remove(ctx context.Context, endpointID int64) (bool, error)
-	EndpointURL(sessionID string) string
+	// SessionOf names the session an endpoint URL was made for, if any.
+	SessionOf(url string) (string, bool)
 }
 
 type Reconciler struct {
@@ -648,7 +649,7 @@ func (r *Reconciler) balances(rep *Report, accounts []ledger.Account, sessions [
 	want := map[string]*books{}
 	for _, s := range sessions {
 		if s.State == store.SessionActive && s.CreatedAt.Before(rep.StartedAt) {
-			want[s.ID] = &books{customer: r.sandbox.Funds, merchant: r.sandbox.MerchantFunds, settled: true,
+			want[s.ID] = &books{customer: s.Funds, merchant: s.MerchantFunds, settled: true,
 				mayLack: s.CreatedAt.After(rep.StartedAt.Add(-r.sandbox.Grace))}
 		}
 	}
@@ -724,9 +725,8 @@ func (r *Reconciler) orphanEndpoints(ctx context.Context, rep *Report, endpoints
 	if r.hooks == nil {
 		return
 	}
-	base := r.hooks.EndpointURL("")
 	for id, url := range endpoints {
-		sid, ours := strings.CutPrefix(url, base)
+		sid, ours := r.hooks.SessionOf(url)
 		if !ours {
 			continue
 		}

@@ -7,6 +7,7 @@ package sandbox
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -85,9 +86,46 @@ var DefaultConfig = Config{
 	MerchantFunds: 1_000 * payment.MinorUnits, Grace: time.Minute, LedgerTimeout: 10 * time.Second,
 }
 
+// PlatformKeyPrefix starts every platform's key.
+const PlatformKeyPrefix = "settle_platform_"
+
+// ValidPlatformKey reports whether key looks like a platform's key.
+func ValidPlatformKey(key string) bool {
+	rest, ok := strings.CutPrefix(key, PlatformKeyPrefix)
+	return ok && ValidKey(KeyPrefix+rest)
+}
+
+// Platform is a merchant known by configuration, such as rush, the sandbox
+// ticket shop. Its key does not expire. It opens a session for each sale
+// and acts on it with its key; the session's events go to WebhookURL.
+type Platform struct {
+	Name       string
+	KeyHash    []byte
+	WebhookURL string
+}
+
+// PlatformConfig is what a platform's sessions get. They are bigger than a
+// visitor's, a sale's worth of payments from one pool customer, and fewer.
+type PlatformConfig struct {
+	TTL time.Duration
+	// MaxSessions is how many sessions each platform may have at once.
+	MaxSessions   int
+	MaxPayments   int
+	Funds         int64
+	MerchantFunds int64
+}
+
+// DefaultPlatformConfig: an hour, two sessions at once (a sale and the one
+// before it), 1,000 payments, 1,000,000.00 credits for the pool customer
+// and 10,000.00 for the merchant, which pays refunds before it has sold.
+var DefaultPlatformConfig = PlatformConfig{
+	TTL: time.Hour, MaxSessions: 2, MaxPayments: 1000, Funds: 1_000_000 * payment.MinorUnits,
+	MerchantFunds: 10_000 * payment.MinorUnits,
+}
+
 // Webhooks gives every session a webhook endpoint of its own.
 type Webhooks interface {
-	Open(ctx context.Context, sessionID string) (endpointID int64, err error)
+	Open(ctx context.Context, sess store.Session) (endpointID int64, err error)
 	Close(ctx context.Context, endpointID int64) error
 }
 
@@ -99,10 +137,24 @@ type Manager struct {
 	// Webhooks, if set, opens an endpoint for every session and closes it
 	// with the session.
 	Webhooks Webhooks
+	// Platforms and the sessions they get.
+	Platforms []Platform
+	Platform  PlatformConfig
 }
 
 func New(st *store.Store, lc *ledger.Client, cfg Config, logger *slog.Logger) *Manager {
-	return &Manager{Config: cfg, store: st, ledger: lc, logger: logger}
+	return &Manager{Config: cfg, store: st, ledger: lc, logger: logger, Platform: DefaultPlatformConfig}
+}
+
+// PlatformByKey finds the platform a key belongs to.
+func (m *Manager) PlatformByKey(key string) (Platform, bool) {
+	h := HashKey(key)
+	for _, p := range m.Platforms {
+		if subtle.ConstantTimeCompare(p.KeyHash, h) == 1 {
+			return p, true
+		}
+	}
+	return Platform{}, false
 }
 
 func (m *Manager) Store() *store.Store    { return m.store }
@@ -122,41 +174,80 @@ func (m *Manager) Setup(ctx context.Context) error {
 // is closed later.
 func (m *Manager) Open(ctx context.Context) (store.Session, string, error) {
 	key := NewKey()
-	sess, err := m.store.CreateSession(ctx, "ses_"+payment.RandomString(20), HashKey(key), m.TTL, m.MaxSessions)
+	sess, err := m.store.CreateSession(ctx, store.NewSession{ID: "ses_" + payment.RandomString(20), KeyHash: HashKey(key), TTL: m.TTL,
+		Funds: m.Funds, MerchantFunds: m.MerchantFunds, MaxPayments: m.MaxPayments}, m.MaxSessions)
 	if err != nil {
 		return store.Session{}, "", err
 	}
+	if sess, err = m.finishOpen(ctx, sess); err != nil {
+		return store.Session{}, "", err
+	}
+	return sess, key, nil
+}
+
+// ErrSessionEnded reports a platform's reference whose session is closing
+// or expired.
+var ErrSessionEnded = errors.New("sandbox: the reference's session has ended")
+
+// OpenPlatform opens the platform's session for reference, or returns the
+// one it has, and reports whether it opened it. A session left opening by
+// an earlier call that failed is finished, so the call can be repeated
+// until it succeeds.
+func (m *Manager) OpenPlatform(ctx context.Context, p Platform, reference string) (store.Session, bool, error) {
+	cfg := m.Platform
+	sess, created, err := m.store.CreatePlatformSession(ctx, store.NewSession{ID: "ses_" + payment.RandomString(20),
+		Platform: p.Name, Reference: reference, TTL: cfg.TTL, Funds: cfg.Funds, MerchantFunds: cfg.MerchantFunds,
+		MaxPayments: cfg.MaxPayments}, cfg.MaxSessions)
+	switch {
+	case err != nil:
+		return store.Session{}, false, err
+	case sess.State == store.SessionClosing || sess.State == store.SessionActive && !sess.Usable(time.Now()):
+		return sess, false, ErrSessionEnded
+	case sess.State == store.SessionOpening:
+		sess, err = m.finishOpen(ctx, sess)
+	}
+	return sess, created, err
+}
+
+// finishOpen makes an opening session's ledger accounts and webhook
+// endpoint and marks it active. Every step may be repeated: the ledger
+// knows its accounts and transfers by ID, and of two endpoints made for a
+// session the one recorded second is deleted.
+func (m *Manager) finishOpen(ctx context.Context, sess store.Session) (store.Session, error) {
 	lctx, cancel := context.WithTimeout(ctx, m.LedgerTimeout)
 	defer cancel()
 	cust, merch := CustomerAccount(sess.ID), MerchantAccount(sess.ID)
 	events := []ledger.Event{
 		ledger.NewAccount(cust, ledger.DebitsMustNotExceedCredits),
 		ledger.NewAccount(merch, ledger.DebitsMustNotExceedCredits),
-		ledger.NewTransfer(sess.ID+":fund", BankAccount, cust, uint64(m.Funds), 0, "sandbox funds"),
+		ledger.NewTransfer(sess.ID+":fund", BankAccount, cust, uint64(sess.Funds), 0, "sandbox funds"),
 	}
-	if m.MerchantFunds > 0 {
-		events = append(events, ledger.NewTransfer(sess.ID+":fund_merchant", BankAccount, merch, uint64(m.MerchantFunds), 0, "sandbox funds"))
+	if sess.MerchantFunds > 0 {
+		events = append(events, ledger.NewTransfer(sess.ID+":fund_merchant", BankAccount, merch, uint64(sess.MerchantFunds), 0, "sandbox funds"))
 	}
-	if _, err = m.ledger.Write(lctx, events...); err != nil {
-
-		return store.Session{}, "", fmt.Errorf("%w: open accounts: %w", ErrLedger, err)
+	if _, err := m.ledger.Write(lctx, events...); err != nil {
+		return store.Session{}, fmt.Errorf("%w: open accounts: %w", ErrLedger, err)
 	}
-	if m.Webhooks != nil {
+	if m.Webhooks != nil && sess.WebhookEndpointID == nil {
 		// An endpoint made but not recorded is left to reconciliation.
-		endpoint, err := m.Webhooks.Open(ctx, sess.ID)
+		endpoint, err := m.Webhooks.Open(ctx, sess)
 		if err != nil {
-			return store.Session{}, "", fmt.Errorf("open webhook endpoint: %w", err)
+			return store.Session{}, fmt.Errorf("open webhook endpoint: %w", err)
 		}
-		if err = m.store.SetWebhookEndpoint(ctx, sess.ID, endpoint); err != nil {
-			return store.Session{}, "", err
+		ok, err := m.store.SetWebhookEndpoint(ctx, sess.ID, endpoint)
+		if err != nil {
+			return store.Session{}, err
 		}
-		sess.WebhookEndpointID = &endpoint
+		if !ok {
+			if err = m.Webhooks.Close(ctx, endpoint); err != nil {
+				return store.Session{}, err
+			}
+		}
 	}
-	if err = m.store.ActivateSession(ctx, sess.ID); err != nil {
-		return store.Session{}, "", err
+	if err := m.store.ActivateSession(ctx, sess.ID); err != nil {
+		return store.Session{}, err
 	}
-	sess.State = store.SessionActive
-	return sess, key, nil
+	return m.store.Session(ctx, sess.ID)
 }
 
 // Balances reads the session's accounts, linearizably.
