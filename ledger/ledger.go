@@ -36,6 +36,15 @@ const (
 	Pending                    = qledger.Pending
 	PostPending                = qledger.PostPending
 	VoidPending                = qledger.VoidPending
+
+	LookupAccounts  = qledger.LookupAccounts
+	LookupTransfers = qledger.LookupTransfers
+	ListAccounts    = qledger.ListAccounts
+	ListTransfers   = qledger.ListTransfers
+	Totals          = qledger.Totals
+
+	MaxBatch = qledger.MaxBatch
+	MaxList  = qledger.MaxList
 )
 
 // NewAccount returns the event that opens an account.

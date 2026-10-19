@@ -1,0 +1,21 @@
+# Development database for settle's integration tests:
+#   DATABASE_URL=postgres://settle:settle@127.0.0.1:55435/settle?sslmode=disable
+name: settle
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: settle
+      POSTGRES_PASSWORD: settle
+      POSTGRES_DB: settle
+    ports:
+      - "127.0.0.1:${SETTLE_POSTGRES_PORT:-55435}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U settle -d settle"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  postgres_data:

@@ -1,0 +1,469 @@
+// Package api is settle's JSON payment API under /v1/. A sandbox session
+// is opened without credentials and returns an API key; every other route
+// needs that key as a bearer token.
+//
+// Requests that change something take an Idempotency-Key header. Their
+// effects and the response are committed in one transaction, so a key's
+// stored response exists exactly when its effects do; a request repeating
+// the key gets that response back, and one arriving while the first is
+// still running waits for it.
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Easlkad/settle/ledger"
+	"github.com/Easlkad/settle/payment"
+	"github.com/Easlkad/settle/sandbox"
+	"github.com/Easlkad/settle/store"
+	"github.com/jackc/pgx/v5"
+)
+
+const maxBody = 16 << 10
+
+// Notice is said wherever a visitor might take the sandbox for a real
+// payment service.
+const Notice = "Sandbox: play money only. No real payments, no card data."
+
+// Saga starts the work a confirmed payment or a requested refund needs,
+// inside the transaction that records it: if that transaction does not
+// commit, the work never starts.
+type Saga interface {
+	StartPayment(ctx context.Context, tx pgx.Tx, p store.Payment) error
+	StartRefund(ctx context.Context, tx pgx.Tx, p store.Payment) error
+}
+
+type server struct {
+	sandbox *sandbox.Manager
+	store   *store.Store
+	saga    Saga
+	logger  *slog.Logger
+	now     func() time.Time
+}
+
+// New returns the handler for /v1/. saga may be nil, and then confirmed
+// payments wait in processing.
+func New(sb *sandbox.Manager, saga Saga, logger *slog.Logger) http.Handler {
+	s := &server{sandbox: sb, store: sb.Store(), saga: saga, logger: logger, now: time.Now}
+	mux := http.NewServeMux()
+	route := func(path string, methods map[string]http.HandlerFunc) {
+		for method, h := range methods {
+			mux.HandleFunc(method+" "+path, h)
+		}
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, newError(http.StatusMethodNotAllowed, typeInvalidRequest, "method_not_allowed", r.Method+" is not allowed here"))
+		})
+	}
+	route("/v1/sessions", map[string]http.HandlerFunc{"POST": s.openSession})
+	route("/v1/session", map[string]http.HandlerFunc{"GET": s.auth(s.getSession)})
+	route("/v1/payments", map[string]http.HandlerFunc{"GET": s.auth(s.listPayments), "POST": s.auth(s.mutate(s.createPayment))})
+	route("/v1/payments/{id}", map[string]http.HandlerFunc{"GET": s.auth(s.getPayment)})
+	route("/v1/payments/{id}/confirm", map[string]http.HandlerFunc{"POST": s.auth(s.mutate(s.confirmPayment))})
+	route("/v1/payments/{id}/refund", map[string]http.HandlerFunc{"POST": s.auth(s.mutate(s.refundPayment))})
+	route("/v1/balance", map[string]http.HandlerFunc{"GET": s.auth(s.balance)})
+	route("/v1/events", map[string]http.HandlerFunc{"GET": s.auth(s.listEvents)})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, newError(http.StatusNotFound, typeNotFound, "route_not_found", "no such route"))
+	})
+	return mux
+}
+
+func (s *server) internal(w http.ResponseWriter, r *http.Request, err error) {
+	s.logger.Error("api", "method", r.Method, "path", r.URL.Path, "err", err)
+	writeError(w, errInternal)
+}
+
+// Authentication
+
+type sessionKey struct{}
+
+func sessionOf(r *http.Request) store.Session { return r.Context().Value(sessionKey{}).(store.Session) }
+
+func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="settle sandbox"`)
+		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || key == "" {
+			writeError(w, newError(http.StatusUnauthorized, typeAuthentication, "missing_api_key",
+				"send your sandbox key as Authorization: Bearer "+sandbox.KeyPrefix+"..."))
+			return
+		}
+		invalid := newError(http.StatusUnauthorized, typeAuthentication, "invalid_api_key", "this API key is not valid")
+		if !sandbox.ValidKey(key) {
+			writeError(w, invalid)
+			return
+		}
+		sess, err := s.store.SessionByKey(r.Context(), sandbox.HashKey(key))
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, invalid)
+			return
+		}
+		if err != nil {
+			s.internal(w, r, err)
+			return
+		}
+		if !sess.Usable(s.now()) {
+			writeError(w, errSessionExpired)
+			return
+		}
+		w.Header().Del("WWW-Authenticate")
+		next(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, sess)))
+	}
+}
+
+var errSessionExpired = newError(http.StatusUnauthorized, typeAuthentication, "session_expired",
+	"this sandbox session has ended; open a new one")
+
+// Mutations and idempotency
+
+// mutation changes a session's payments inside tx and returns the status
+// and body to answer with. An *Error it returns is the answer too, and is
+// kept for the idempotency key; any other error answers 500 and keeps
+// nothing, so the request can be retried.
+type mutation func(ctx context.Context, tx pgx.Tx, sess store.Session, r *http.Request, body []byte) (int, any, error)
+
+func (s *server) mutate(fn mutation) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+		if err != nil {
+			writeError(w, errBodyTooLarge)
+			return
+		}
+		if hasCardData(body) {
+			writeError(w, errCardData)
+			return
+		}
+		key := r.Header.Get("Idempotency-Key")
+		if _, sent := r.Header["Idempotency-Key"]; sent && !validIdempotencyKey(key) {
+			writeError(w, &Error{Status: http.StatusBadRequest, Type: typeIdempotency, Code: "invalid_idempotency_key",
+				Message: "Idempotency-Key must be 1 to 255 printable ASCII characters without spaces"})
+			return
+		}
+		sum := sha256.Sum256(bytes.Join([][]byte{[]byte(r.Method), []byte(r.URL.Path), body}, []byte{'\n'}))
+		sess := sessionOf(r)
+
+		var (
+			status   int
+			response []byte
+			replayed bool
+		)
+		err = s.store.Tx(r.Context(), func(tx pgx.Tx) error {
+			if key != "" {
+				st, err := s.store.ClaimIdempotency(r.Context(), tx, sess.ID, key, sum[:])
+				if err != nil {
+					return err
+				}
+				if st != nil {
+					if !bytes.Equal(st.RequestHash, sum[:]) {
+						return &Error{Status: http.StatusUnprocessableEntity, Type: typeIdempotency, Code: "idempotency_key_reused",
+							Message: "this Idempotency-Key was used for a different request; use a new key"}
+					}
+					status, response, replayed = st.StatusCode, st.Response, true
+					return nil
+				}
+			}
+			locked, err := store.LockSession(r.Context(), tx, sess.ID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if err != nil || !locked.Usable(s.now()) {
+				return errSessionExpired
+			}
+			if _, err = tx.Exec(r.Context(), `SAVEPOINT mutation`); err != nil {
+				return err
+			}
+			code, out, err := fn(r.Context(), tx, locked, r, body)
+			if e := (*Error)(nil); errors.As(err, &e) {
+				if _, err = tx.Exec(r.Context(), `ROLLBACK TO SAVEPOINT mutation`); err != nil {
+					return err
+				}
+				code, out = e.Status, errorBody{e}
+			} else if err != nil {
+				return err
+			}
+			status = code
+			if response, err = json.Marshal(out); err != nil {
+				return err
+			}
+			if key != "" {
+				return store.SaveIdempotency(r.Context(), tx, sess.ID, key, status, response)
+			}
+			return nil
+		})
+		var e *Error
+		switch {
+		case errors.As(err, &e):
+			writeError(w, e)
+		case errors.Is(err, store.ErrIdempotencyBusy):
+			writeError(w, &Error{Status: http.StatusConflict, Type: typeIdempotency, Code: "idempotency_in_progress",
+				Message: "a request with this Idempotency-Key is still running; retry shortly"})
+		case err != nil:
+			s.internal(w, r, err)
+		default:
+			if replayed {
+				w.Header().Set("Idempotent-Replayed", "true")
+			}
+			writeRaw(w, status, response)
+		}
+	}
+}
+
+// Sessions
+
+type sessionView struct {
+	ID            string    `json:"id"`
+	APIKey        string    `json:"api_key,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	PaymentsUsed  int       `json:"payments_used"`
+	PaymentsLimit int       `json:"payments_limit"`
+	Unit          string    `json:"unit"`
+	StartingFunds int64     `json:"starting_funds"`
+	Notice        string    `json:"notice"`
+}
+
+func (s *server) sessionView(sess store.Session) sessionView {
+	return sessionView{ID: sess.ID, ExpiresAt: sess.ExpiresAt, PaymentsUsed: sess.Payments, PaymentsLimit: s.sandbox.MaxPayments,
+		Unit: payment.Unit, StartingFunds: s.sandbox.Funds, Notice: Notice}
+}
+
+func (s *server) openSession(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeError(w, errBodyTooLarge)
+		return
+	}
+	if hasCardData(body) {
+		writeError(w, errCardData)
+		return
+	}
+	if _, e := parseObject(body); e != nil {
+		writeError(w, e)
+		return
+	}
+	sess, key, err := s.sandbox.Open(r.Context())
+	switch {
+	case errors.Is(err, store.ErrSandboxFull):
+		writeError(w, newError(http.StatusServiceUnavailable, typeLimit, "sandbox_full", "the sandbox is full; try again in a few minutes"))
+		return
+	case errors.Is(err, sandbox.ErrLedger):
+		s.logger.Warn("open session", "err", err)
+		writeError(w, errLedgerUnavailable)
+		return
+	case err != nil:
+		s.internal(w, r, err)
+		return
+	}
+	v := s.sessionView(sess)
+	v.APIKey = key
+	writeJSON(w, http.StatusCreated, v)
+}
+
+func (s *server) getSession(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.sessionView(sessionOf(r)))
+}
+
+// Payments
+
+type paymentView struct {
+	store.Payment
+	Timeline []store.Step `json:"timeline"`
+}
+
+func viewPayment(ctx context.Context, db store.DB, p store.Payment) (paymentView, error) {
+	steps, err := store.Timeline(ctx, db, p.ID)
+	return paymentView{Payment: p, Timeline: steps}, err
+}
+
+var errPaymentNotFound = newError(http.StatusNotFound, typeNotFound, "payment_not_found", "no such payment in this session")
+
+// errStale answers a change that lost a race the row locks should have
+// prevented: the payment moved on meanwhile.
+var errStale = newError(http.StatusConflict, typeConflict, "invalid_status", "the payment changed meanwhile; read it again")
+
+func (s *server) createPayment(ctx context.Context, tx pgx.Tx, sess store.Session, r *http.Request, body []byte) (int, any, error) {
+	req, e := parseCreate(body)
+	if e != nil {
+		return 0, nil, e
+	}
+	p, err := store.CreatePayment(ctx, tx, sess.ID, req.Amount, req.Scenario, req.Description, s.sandbox.MaxPayments)
+	if errors.Is(err, store.ErrPaymentLimit) {
+		return 0, nil, newError(http.StatusForbidden, typeLimit, "session_payment_limit",
+			"this session has made all "+strconv.Itoa(s.sandbox.MaxPayments)+" payments it may; open a new session")
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	if req.Confirm {
+		if p, err = s.confirm(ctx, tx, p); err != nil {
+			return 0, nil, err
+		}
+	}
+	v, err := viewPayment(ctx, tx, p)
+	return http.StatusCreated, v, err
+}
+
+func (s *server) confirm(ctx context.Context, tx pgx.Tx, p store.Payment) (store.Payment, error) {
+	if p.Status != payment.RequiresConfirmation {
+		return p, newError(http.StatusConflict, typeConflict, "invalid_status",
+			"only a payment in requires_confirmation can be confirmed; this one is "+string(p.Status))
+	}
+	p, err := store.Transition(ctx, tx, p.ID, payment.RequiresConfirmation, payment.Processing, "confirmed", "", nil)
+	if errors.Is(err, store.ErrStaleStatus) {
+		return p, errStale
+	}
+	if err == nil && s.saga != nil {
+		err = s.saga.StartPayment(ctx, tx, p)
+	}
+	return p, err
+}
+
+func (s *server) confirmPayment(ctx context.Context, tx pgx.Tx, sess store.Session, r *http.Request, body []byte) (int, any, error) {
+	if _, e := parseObject(body); e != nil {
+		return 0, nil, e
+	}
+	p, err := store.LockPayment(ctx, tx, sess.ID, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, nil, errPaymentNotFound
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	if p, err = s.confirm(ctx, tx, p); err != nil {
+		return 0, nil, err
+	}
+	v, err := viewPayment(ctx, tx, p)
+	return http.StatusOK, v, err
+}
+
+func (s *server) refundPayment(ctx context.Context, tx pgx.Tx, sess store.Session, r *http.Request, body []byte) (int, any, error) {
+	if _, e := parseObject(body); e != nil {
+		return 0, nil, e
+	}
+	p, err := store.LockPayment(ctx, tx, sess.ID, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, nil, errPaymentNotFound
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	switch {
+	case p.Status == payment.Refunded:
+		return 0, nil, newError(http.StatusConflict, typeConflict, "already_refunded", "this payment has been refunded")
+	case p.Status != payment.Succeeded:
+		return 0, nil, newError(http.StatusConflict, typeConflict, "invalid_status",
+			"only a succeeded payment can be refunded; this one is "+string(p.Status))
+	case p.RefundRequestedAt != nil:
+		return 0, nil, newError(http.StatusConflict, typeConflict, "refund_in_progress", "a refund of this payment is under way")
+	}
+	if p, err = store.RequestRefund(ctx, tx, p.ID); err != nil {
+		if errors.Is(err, store.ErrStaleStatus) {
+			err = errStale
+		}
+		return 0, nil, err
+	}
+	if s.saga != nil {
+		if err = s.saga.StartRefund(ctx, tx, p); err != nil {
+			return 0, nil, err
+		}
+	}
+	v, err := viewPayment(ctx, tx, p)
+	return http.StatusOK, v, err
+}
+
+func (s *server) getPayment(w http.ResponseWriter, r *http.Request) {
+	p, err := s.store.Payment(r.Context(), sessionOf(r).ID, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, errPaymentNotFound)
+		return
+	}
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	v, err := viewPayment(r.Context(), s.store.Pool(), p)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// limitParam reads ?limit=, from 1 to max, def when absent.
+func limitParam(r *http.Request, def, max int) (int, *Error) {
+	v := r.URL.Query().Get("limit")
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > max {
+		return 0, paramError("invalid_param", "limit", "limit must be a number from 1 to "+strconv.Itoa(max))
+	}
+	return n, nil
+}
+
+type listView[T any] struct {
+	Data []T `json:"data"`
+}
+
+func (s *server) listPayments(w http.ResponseWriter, r *http.Request) {
+	limit, e := limitParam(r, 20, 50)
+	if e != nil {
+		writeError(w, e)
+		return
+	}
+	ps, err := s.store.Payments(r.Context(), sessionOf(r).ID, limit)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, listView[store.Payment]{Data: ps})
+}
+
+// Balance and events
+
+type accountView struct {
+	Account    string `json:"account"`
+	Balance    int64  `json:"balance"`
+	Available  int64  `json:"available"`
+	PendingOut uint64 `json:"pending_out"`
+	PendingIn  uint64 `json:"pending_in"`
+}
+
+func viewAccount(a ledger.Account) accountView {
+	return accountView{Account: a.ID, Balance: ledger.Balance(a), Available: ledger.Available(a),
+		PendingOut: a.DebitsPending, PendingIn: a.CreditsPending}
+}
+
+func (s *server) balance(w http.ResponseWriter, r *http.Request) {
+	cust, merch, err := s.sandbox.Balances(r.Context(), sessionOf(r).ID)
+	if err != nil {
+		s.logger.Warn("balance", "err", err)
+		writeError(w, errLedgerUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"unit": payment.Unit, "customer": viewAccount(cust), "merchant": viewAccount(merch)})
+}
+
+func (s *server) listEvents(w http.ResponseWriter, r *http.Request) {
+	limit, e := limitParam(r, 50, 100)
+	if e != nil {
+		writeError(w, e)
+		return
+	}
+	events, err := s.store.Events(r.Context(), sessionOf(r).ID, r.URL.Query().Get("after"), limit)
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, listView[store.Event]{Data: events})
+}
