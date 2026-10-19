@@ -86,3 +86,4 @@ Alt kararlar (kullanıcı onayı): confirm akışı + `"confirm": true` kısayol
 - Ücret hesabının (`fees`) toplamı kapanmış oturumların ücretlerini de içerdiği için mutabakat onu kontrol etmiyor (yalnız testlerdeki `checkBooks` kontrol ediyor).
 - Panel polling'i oturum başına sürekli defter okuması yapar (ReadIndex + toplamlar + transfer listesi + 3 düğüm durumu); sekme gizliyken yavaşlar. 500 oturumun hepsi açıkken yük Aşama 6'da ölçülmeli.
 - Lider öldürme cooldown'u süreç belleğinde (tek settle örneği varsayımı).
+- Açık konu (kullanıcı sonra dönecek): panel API key'ini sessionStorage'da tutuyor; XSS'e karşı ek önlem olarak CSP'ye `require-trusted-types-for 'script'` eklenebilir (JS zaten innerHTML kullanmıyor).
