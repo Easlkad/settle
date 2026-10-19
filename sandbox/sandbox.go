@@ -84,11 +84,20 @@ var DefaultConfig = Config{
 	MerchantFunds: 1_000 * payment.MinorUnits, Grace: time.Minute, LedgerTimeout: 10 * time.Second,
 }
 
+// Webhooks gives every session a webhook endpoint of its own.
+type Webhooks interface {
+	Open(ctx context.Context, sessionID string) (endpointID int64, err error)
+	Close(ctx context.Context, endpointID int64) error
+}
+
 type Manager struct {
 	Config
 	store  *store.Store
 	ledger *ledger.Client
 	logger *slog.Logger
+	// Webhooks, if set, opens an endpoint for every session and closes it
+	// with the session.
+	Webhooks Webhooks
 }
 
 func New(st *store.Store, lc *ledger.Client, cfg Config, logger *slog.Logger) *Manager {
@@ -131,6 +140,17 @@ func (m *Manager) Open(ctx context.Context) (store.Session, string, error) {
 
 		return store.Session{}, "", fmt.Errorf("%w: open accounts: %w", ErrLedger, err)
 	}
+	if m.Webhooks != nil {
+		// An endpoint made but not recorded is left to reconciliation.
+		endpoint, err := m.Webhooks.Open(ctx, sess.ID)
+		if err != nil {
+			return store.Session{}, "", fmt.Errorf("open webhook endpoint: %w", err)
+		}
+		if err = m.store.SetWebhookEndpoint(ctx, sess.ID, endpoint); err != nil {
+			return store.Session{}, "", err
+		}
+		sess.WebhookEndpointID = &endpoint
+	}
 	if err = m.store.ActivateSession(ctx, sess.ID); err != nil {
 		return store.Session{}, "", err
 	}
@@ -159,16 +179,27 @@ func (m *Manager) Close(ctx context.Context, id string) (bool, error) {
 	if err != nil || !ok {
 		return false, err
 	}
-	if err = m.purge(ctx, id); err != nil {
+	if err = m.Purge(ctx, id); err != nil {
 		return false, err
+	}
+	if m.Webhooks != nil {
+		sess, err := m.store.Session(ctx, id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return false, err
+		}
+		if err == nil && sess.WebhookEndpointID != nil {
+			if err = m.Webhooks.Close(ctx, *sess.WebhookEndpointID); err != nil {
+				return false, err
+			}
+		}
 	}
 	return true, m.store.DeleteSession(ctx, id)
 }
 
-// purge moves every balance under the session's prefix back to the bank and
+// Purge moves every balance under the session's prefix back to the bank and
 // removes its accounts and transfers, in one batch. Run again after an
 // unknown outcome, it finds the accounts gone or still there, never half.
-func (m *Manager) purge(ctx context.Context, id string) error {
+func (m *Manager) Purge(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, m.LedgerTimeout)
 	defer cancel()
 	prefix := id + ":"

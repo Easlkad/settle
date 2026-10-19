@@ -71,16 +71,19 @@ type Ref struct {
 
 func (r Ref) ref() Ref { return r }
 
-// Ledger transfer IDs. They start with the session's ID, so closing the
-// session purges them with its accounts.
-func (r Ref) id(suffix string) string { return r.Session + ":" + r.Payment + ":" + suffix }
+// TransferID names a ledger transfer of the payment. Transfer IDs start
+// with the session's ID, so closing the session purges them with its
+// accounts.
+func (r Ref) TransferID(suffix string) string { return r.Session + ":" + r.Payment + ":" + suffix }
 
-// refundID names a ledger transfer of this refund: a refund that failed
+// RefundTransferID names a ledger transfer of this refund: a refund that failed
 // leaves its transfers behind, and the next one needs IDs of its own.
-func (r Ref) refundID(suffix string) string { return r.id("r" + strconv.Itoa(r.Refund) + suffix) }
+func (r Ref) RefundTransferID(suffix string) string {
+	return r.TransferID("r" + strconv.Itoa(r.Refund) + suffix)
+}
 
-// bankRefundID names this refund at the bank.
-func (r Ref) bankRefundID() string { return r.Payment + ":refund" + strconv.Itoa(r.Refund) }
+// BankRefundID names this refund at the bank.
+func (r Ref) BankRefundID() string { return r.Payment + ":refund" + strconv.Itoa(r.Refund) }
 
 // Job kinds, one per step and compensation.
 type (
@@ -283,7 +286,7 @@ func (s *Saga) payOpen(ctx context.Context, a attempt) error {
 }
 
 func (s *Saga) payHold(ctx context.Context, a attempt) error {
-	err := s.write(ctx, ledger.NewTransfer(a.id("hold"), sandbox.CustomerAccount(a.Session), sandbox.BankAccount,
+	err := s.write(ctx, ledger.NewTransfer(a.TransferID("hold"), sandbox.CustomerAccount(a.Session), sandbox.BankAccount,
 		uint64(a.Amount), ledger.Pending, "payment "+a.Payment))
 	if code, refused := ledger.Refused(err); refused {
 		failure := FailProcessing
@@ -356,11 +359,11 @@ func (s *Saga) payCharge(ctx context.Context, a attempt) error {
 func (s *Saga) payCapture(ctx context.Context, a attempt) error {
 	fee := payment.Fee(a.Amount)
 	events := []ledger.Event{
-		ledger.Post(a.id("post"), a.id("hold"), "capture"),
-		ledger.NewTransfer(a.id("net"), sandbox.BankAccount, sandbox.MerchantAccount(a.Session), uint64(a.Amount-fee), 0, "payment "+a.Payment),
+		ledger.Post(a.TransferID("post"), a.TransferID("hold"), "capture"),
+		ledger.NewTransfer(a.TransferID("net"), sandbox.BankAccount, sandbox.MerchantAccount(a.Session), uint64(a.Amount-fee), 0, "payment "+a.Payment),
 	}
 	if fee > 0 {
-		events = append(events, ledger.NewTransfer(a.id("fee"), sandbox.BankAccount, sandbox.FeeAccount, uint64(fee), 0, "fee on "+a.Payment))
+		events = append(events, ledger.NewTransfer(a.TransferID("fee"), sandbox.BankAccount, sandbox.FeeAccount, uint64(fee), 0, "fee on "+a.Payment))
 	}
 	if err := s.write(ctx, events...); err != nil {
 		if _, refused := ledger.Refused(err); refused {
@@ -373,7 +376,7 @@ func (s *Saga) payCapture(ctx context.Context, a attempt) error {
 		return err
 	}
 	return s.store.Tx(ctx, func(tx pgx.Tx) error {
-		_, err := store.Transition(ctx, tx, a.Payment, payment.Processing, payment.Succeeded, "captured",
+		_, err := s.store.Transition(ctx, tx, a.Payment, payment.Processing, payment.Succeeded, "captured",
 			"fee "+strconv.FormatInt(fee, 10), nil)
 		if errors.Is(err, store.ErrStaleStatus) {
 			return s.already(ctx, tx, a, payment.Succeeded)
@@ -395,7 +398,7 @@ func (s *Saga) already(ctx context.Context, tx pgx.Tx, a attempt, want payment.S
 }
 
 func (s *Saga) payRelease(ctx context.Context, a attempt) error {
-	if voided, err := s.void(ctx, a.id("void"), a.id("hold")); err != nil || !voided {
+	if voided, err := s.void(ctx, a.TransferID("void"), a.TransferID("hold")); err != nil || !voided {
 		return err
 	}
 	return s.step(ctx, a, payment.Processing, "hold_released", a.String())
@@ -418,7 +421,7 @@ func (s *Saga) payReverse(ctx context.Context, a attempt) error {
 // a hold step that gave up after its write took effect, and marks the
 // payment failed.
 func (s *Saga) payFail(ctx context.Context, a attempt) error {
-	if _, err := s.void(ctx, a.id("void"), a.id("hold")); err != nil {
+	if _, err := s.void(ctx, a.TransferID("void"), a.TransferID("hold")); err != nil {
 		return err
 	}
 	return s.store.Tx(ctx, func(tx pgx.Tx) error {
@@ -433,7 +436,7 @@ func (s *Saga) payFail(ctx context.Context, a attempt) error {
 		if p.FailureCode != nil {
 			code = *p.FailureCode
 		}
-		_, err = store.Transition(ctx, tx, a.Payment, payment.Processing, payment.Failed, "failed", code, &code)
+		_, err = s.store.Transition(ctx, tx, a.Payment, payment.Processing, payment.Failed, "failed", code, &code)
 		if errors.Is(err, store.ErrStaleStatus) {
 			return s.already(ctx, tx, a, payment.Failed)
 		}
@@ -448,7 +451,7 @@ func (s *Saga) refOpen(ctx context.Context, a attempt) error {
 }
 
 func (s *Saga) refHold(ctx context.Context, a attempt) error {
-	err := s.write(ctx, ledger.NewTransfer(a.refundID("hold"), sandbox.MerchantAccount(a.Session), sandbox.BankAccount,
+	err := s.write(ctx, ledger.NewTransfer(a.RefundTransferID("hold"), sandbox.MerchantAccount(a.Session), sandbox.BankAccount,
 		uint64(a.Amount), ledger.Pending, "refund of "+a.Payment))
 	if code, refused := ledger.Refused(err); refused {
 		failure := FailProcessing
@@ -474,7 +477,7 @@ func (s *Saga) refundFail(ctx context.Context, a attempt, code, step, detail str
 }
 
 func (s *Saga) refBank(ctx context.Context, a attempt) error {
-	id := a.bankRefundID()
+	id := a.BankRefundID()
 	req := bank.RefundRequest{ID: id, ChargeID: a.Payment, Merchant: a.Session, Amount: a.Amount}
 	op, err := s.bankCall(ctx, a, payment.Succeeded, bank.Refund, id, func() (bank.Operation, error) { return s.bank.Refund(ctx, req) })
 	if errors.Is(err, bank.ErrConflict) {
@@ -495,8 +498,8 @@ func (s *Saga) refBank(ctx context.Context, a attempt) error {
 
 func (s *Saga) refComplete(ctx context.Context, a attempt) error {
 	err := s.write(ctx,
-		ledger.Post(a.refundID("post"), a.refundID("hold"), "refund"),
-		ledger.NewTransfer(a.refundID("credit"), sandbox.BankAccount, sandbox.CustomerAccount(a.Session), uint64(a.Amount), 0, "refund of "+a.Payment))
+		ledger.Post(a.RefundTransferID("post"), a.RefundTransferID("hold"), "refund"),
+		ledger.NewTransfer(a.RefundTransferID("credit"), sandbox.BankAccount, sandbox.CustomerAccount(a.Session), uint64(a.Amount), 0, "refund of "+a.Payment))
 	if err != nil {
 		// Even a refusal is retried: the bank has refunded, and the
 		// customer must get the money back here too.
@@ -506,7 +509,7 @@ func (s *Saga) refComplete(ctx context.Context, a attempt) error {
 		return err
 	}
 	return s.store.Tx(ctx, func(tx pgx.Tx) error {
-		_, err := store.Transition(ctx, tx, a.Payment, payment.Succeeded, payment.Refunded, "refunded", "", nil)
+		_, err := s.store.Transition(ctx, tx, a.Payment, payment.Succeeded, payment.Refunded, "refunded", "", nil)
 		if errors.Is(err, store.ErrStaleStatus) {
 			return s.already(ctx, tx, a, payment.Refunded)
 		}
@@ -515,7 +518,7 @@ func (s *Saga) refComplete(ctx context.Context, a attempt) error {
 }
 
 func (s *Saga) refRelease(ctx context.Context, a attempt) error {
-	if voided, err := s.void(ctx, a.refundID("void"), a.refundID("hold")); err != nil || !voided {
+	if voided, err := s.void(ctx, a.RefundTransferID("void"), a.RefundTransferID("hold")); err != nil || !voided {
 		return err
 	}
 	return s.step(ctx, a, payment.Succeeded, "refund_hold_released", a.String())
@@ -524,11 +527,11 @@ func (s *Saga) refRelease(ctx context.Context, a attempt) error {
 // refAbort runs last of the compensations: it voids the hold once more and
 // ends the refund as failed. The payment stays succeeded.
 func (s *Saga) refAbort(ctx context.Context, a attempt) error {
-	if _, err := s.void(ctx, a.refundID("void"), a.refundID("hold")); err != nil {
+	if _, err := s.void(ctx, a.RefundTransferID("void"), a.RefundTransferID("hold")); err != nil {
 		return err
 	}
 	return s.store.Tx(ctx, func(tx pgx.Tx) error {
-		_, err := store.EndFailedRefund(ctx, tx, a.Payment, FailProcessing)
+		_, err := s.store.EndFailedRefund(ctx, tx, a.Payment, FailProcessing)
 		return err
 	})
 }

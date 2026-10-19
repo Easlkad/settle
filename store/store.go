@@ -51,7 +51,18 @@ type Session struct {
 	Payments  int
 	CreatedAt time.Time
 	ExpiresAt time.Time
+	// The session's endpoint at relay, once it has one, and how its
+	// receiver answers.
+	WebhookEndpointID *int64
+	WebhookMode       string
 }
+
+// Webhook receiver modes.
+const (
+	WebhookOK   = "ok"
+	WebhookFail = "fail"
+	WebhookHang = "hang"
+)
 
 // Usable reports whether the session may be used at t.
 func (s Session) Usable(t time.Time) bool { return s.State == SessionActive && t.Before(s.ExpiresAt) }
@@ -86,6 +97,7 @@ type Step struct {
 
 type Event struct {
 	ID        int64           `json:"-"`
+	SessionID string          `json:"-"`
 	PublicID  string          `json:"id"`
 	Type      string          `json:"type"`
 	PaymentID string          `json:"payment_id"`
@@ -105,6 +117,9 @@ type Store struct {
 	// IdempotencyWait is how long a request waits for another one holding
 	// the same idempotency key.
 	IdempotencyWait time.Duration
+	// Outbox, if set, is handed every event in the transaction that
+	// records it, to send it on: it is sent exactly when it happened.
+	Outbox func(ctx context.Context, tx pgx.Tx, ev Event) error
 }
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool, IdempotencyWait: 2 * time.Second} }
@@ -173,11 +188,24 @@ func (s *Store) CreateSession(ctx context.Context, id string, keyHash []byte, tt
 		if n >= max {
 			return ErrSandboxFull
 		}
-		return tx.QueryRow(ctx, `INSERT INTO settle_sessions (id, key_hash, expires_at) VALUES ($1, $2, now() + $3::interval)
-			RETURNING id, state, payments, created_at, expires_at`, id, keyHash, ttl).
-			Scan(&sess.ID, &sess.State, &sess.Payments, &sess.CreatedAt, &sess.ExpiresAt)
+		var err error
+		sess, err = scanSession(tx.QueryRow(ctx, `INSERT INTO settle_sessions (id, key_hash, expires_at) VALUES ($1, $2, now() + $3::interval)
+			RETURNING `+sessionColumns, id, keyHash, ttl))
+		return err
 	})
 	return sess, err
+}
+
+// SetWebhookEndpoint records an opening session's endpoint at relay.
+func (s *Store) SetWebhookEndpoint(ctx context.Context, id string, endpointID int64) error {
+	_, err := s.pool.Exec(ctx, `UPDATE settle_sessions SET webhook_endpoint_id = $2 WHERE id = $1`, id, endpointID)
+	return err
+}
+
+// SetWebhookMode sets how the session's receiver answers.
+func SetWebhookMode(ctx context.Context, db DB, id, mode string) error {
+	_, err := db.Exec(ctx, `UPDATE settle_sessions SET webhook_mode = $2 WHERE id = $1`, id, mode)
+	return err
 }
 
 // ActivateSession marks an opening session active.
@@ -189,11 +217,11 @@ func (s *Store) ActivateSession(ctx context.Context, id string) error {
 	return err
 }
 
-const sessionColumns = `id, state, payments, created_at, expires_at`
+const sessionColumns = `id, state, payments, created_at, expires_at, webhook_endpoint_id, webhook_mode`
 
 func scanSession(row pgx.Row) (Session, error) {
 	var sess Session
-	err := row.Scan(&sess.ID, &sess.State, &sess.Payments, &sess.CreatedAt, &sess.ExpiresAt)
+	err := row.Scan(&sess.ID, &sess.State, &sess.Payments, &sess.CreatedAt, &sess.ExpiresAt, &sess.WebhookEndpointID, &sess.WebhookMode)
 	return sess, notFound(err)
 }
 
@@ -357,7 +385,7 @@ func SetRefundFailureCode(ctx context.Context, db DB, id, code string) error {
 // EndFailedRefund ends a refund under way that did not happen: the payment
 // stays succeeded, may be refunded again, and keeps the reason, defaultCode
 // if none was recorded. It reports whether a refund was under way.
-func EndFailedRefund(ctx context.Context, tx pgx.Tx, id, defaultCode string) (bool, error) {
+func (s *Store) EndFailedRefund(ctx context.Context, tx pgx.Tx, id, defaultCode string) (bool, error) {
 	p, err := scanPayment(tx.QueryRow(ctx, `UPDATE settle_payments
 		SET refund_requested_at = NULL, refund_failure_code = coalesce(refund_failure_code, $2), updated_at = now()
 		WHERE id = $1 AND status = 'succeeded' AND refund_requested_at IS NOT NULL RETURNING `+paymentColumns, id, defaultCode))
@@ -367,13 +395,27 @@ func EndFailedRefund(ctx context.Context, tx pgx.Tx, id, defaultCode string) (bo
 	if err != nil {
 		return false, err
 	}
-	return true, AddStep(ctx, tx, id, p.Status, "refund_failed", *p.RefundFailureCode)
+	if err = AddStep(ctx, tx, id, p.Status, "refund_failed", *p.RefundFailureCode); err != nil {
+		return false, err
+	}
+	return true, s.addEvent(ctx, tx, EventRefundFailed, p)
 }
+
+// Event types: a payment's outcomes, and a refund that did not happen.
+const (
+	EventSucceeded    = "payment.succeeded"
+	EventFailed       = "payment.failed"
+	EventRefunded     = "payment.refunded"
+	EventRefundFailed = "payment.refund_failed"
+)
+
+// EventTypes lists every event type.
+var EventTypes = []string{EventSucceeded, EventFailed, EventRefunded, EventRefundFailed}
 
 // Transition moves a payment from one status to the next, records the step
 // and, for an outcome a merchant cares about, an event. It fails with
 // ErrStaleStatus if the payment is no longer in from.
-func Transition(ctx context.Context, tx pgx.Tx, id string, from, to payment.Status, step, detail string, failureCode *string) (Payment, error) {
+func (s *Store) Transition(ctx context.Context, tx pgx.Tx, id string, from, to payment.Status, step, detail string, failureCode *string) (Payment, error) {
 	if !payment.CanTransition(from, to) {
 		return Payment{}, fmt.Errorf("store: no transition from %s to %s", from, to)
 	}
@@ -390,7 +432,7 @@ func Transition(ctx context.Context, tx pgx.Tx, id string, from, to payment.Stat
 	}
 	switch to {
 	case payment.Succeeded, payment.Failed, payment.Refunded:
-		err = addEvent(ctx, tx, "payment."+string(to), p)
+		err = s.addEvent(ctx, tx, "payment."+string(to), p)
 	}
 	return p, err
 }
@@ -415,14 +457,18 @@ func AddStep(ctx context.Context, db DB, id string, status payment.Status, step,
 	return err
 }
 
-func addEvent(ctx context.Context, tx pgx.Tx, typ string, p Payment) error {
+func (s *Store) addEvent(ctx context.Context, tx pgx.Tx, typ string, p Payment) error {
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO settle_events (public_id, session_id, type, payment_id, data) VALUES ($1, $2, $3, $4, $5)`,
-		"evt_"+payment.RandomString(20), p.SessionID, typ, p.ID, data)
-	return err
+	ev := Event{SessionID: p.SessionID, PublicID: "evt_" + payment.RandomString(20), Type: typ, PaymentID: p.ID}
+	err = tx.QueryRow(ctx, `INSERT INTO settle_events (public_id, session_id, type, payment_id, data) VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, data, created_at`, ev.PublicID, ev.SessionID, typ, p.ID, data).Scan(&ev.ID, &ev.Data, &ev.CreatedAt)
+	if err != nil || s.Outbox == nil {
+		return err
+	}
+	return s.Outbox(ctx, tx, ev)
 }
 
 // PaymentByID reads a payment, whatever its session.
@@ -473,4 +519,30 @@ func (s *Store) Events(ctx context.Context, sessionID, after string, limit int) 
 		err := row.Scan(&e.ID, &e.PublicID, &e.Type, &e.PaymentID, &e.Data, &e.CreatedAt)
 		return e, err
 	})
+}
+
+// AllSessions lists every session.
+func AllSessions(ctx context.Context, db DB) ([]Session, error) {
+	rows, err := db.Query(ctx, `SELECT `+sessionColumns+` FROM settle_sessions`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Session, error) { return scanSession(row) })
+}
+
+// AllPayments lists every payment of every session.
+func AllPayments(ctx context.Context, db DB) ([]Payment, error) {
+	rows, err := db.Query(ctx, `SELECT `+paymentColumns+` FROM settle_payments`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Payment, error) { return scanPayment(row) })
+}
+
+// PrepareLateRefund readies a succeeded payment for a refund found done
+// after the fact: no refund failure is kept, and the refund has a time.
+func PrepareLateRefund(ctx context.Context, tx pgx.Tx, id string) error {
+	_, err := tx.Exec(ctx, `UPDATE settle_payments SET refund_failure_code = NULL, refund_requested_at = coalesce(refund_requested_at, now())
+		WHERE id = $1 AND status = 'succeeded'`, id)
+	return err
 }

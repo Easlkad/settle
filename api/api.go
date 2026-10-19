@@ -24,8 +24,10 @@ import (
 
 	"github.com/Easlkad/settle/ledger"
 	"github.com/Easlkad/settle/payment"
+	"github.com/Easlkad/settle/reconcile"
 	"github.com/Easlkad/settle/sandbox"
 	"github.com/Easlkad/settle/store"
+	"github.com/Easlkad/settle/webhook"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -43,18 +45,30 @@ type Saga interface {
 	StartRefund(ctx context.Context, tx pgx.Tx, p store.Payment) error
 }
 
+// Options are the API's parts besides payments. Each may be left out.
+type Options struct {
+	// Saga starts confirmed payments and requested refunds; without it
+	// they wait in processing.
+	Saga Saga
+	// Webhooks shows a session its endpoint, deliveries and receiver.
+	Webhooks *webhook.Hub
+	// Reconciler shows the last reconciliation and runs one on request,
+	// at most once every ReconcileCooldown across all sessions.
+	Reconciler        *reconcile.Reconciler
+	ReconcileCooldown time.Duration
+}
+
 type server struct {
+	Options
 	sandbox *sandbox.Manager
 	store   *store.Store
-	saga    Saga
 	logger  *slog.Logger
 	now     func() time.Time
 }
 
-// New returns the handler for /v1/. saga may be nil, and then confirmed
-// payments wait in processing.
-func New(sb *sandbox.Manager, saga Saga, logger *slog.Logger) http.Handler {
-	s := &server{sandbox: sb, store: sb.Store(), saga: saga, logger: logger, now: time.Now}
+// New returns the handler for /v1/.
+func New(sb *sandbox.Manager, logger *slog.Logger, o Options) http.Handler {
+	s := &server{Options: o, sandbox: sb, store: sb.Store(), logger: logger, now: time.Now}
 	mux := http.NewServeMux()
 	route := func(path string, methods map[string]http.HandlerFunc) {
 		for method, h := range methods {
@@ -72,6 +86,14 @@ func New(sb *sandbox.Manager, saga Saga, logger *slog.Logger) http.Handler {
 	route("/v1/payments/{id}/refund", map[string]http.HandlerFunc{"POST": s.auth(s.mutate(s.refundPayment))})
 	route("/v1/balance", map[string]http.HandlerFunc{"GET": s.auth(s.balance)})
 	route("/v1/events", map[string]http.HandlerFunc{"GET": s.auth(s.listEvents)})
+	if o.Webhooks != nil {
+		route("/v1/webhooks", map[string]http.HandlerFunc{"GET": s.auth(s.webhooks)})
+		route("/v1/webhooks/receiver", map[string]http.HandlerFunc{"POST": s.auth(s.mutate(s.setReceiver))})
+		route("/v1/webhooks/deliveries/{id}/resend", map[string]http.HandlerFunc{"POST": s.auth(s.mutate(s.resend))})
+	}
+	if o.Reconciler != nil {
+		route("/v1/reconciliation", map[string]http.HandlerFunc{"GET": s.auth(s.reconciliation), "POST": s.auth(s.reconcile)})
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, newError(http.StatusNotFound, typeNotFound, "route_not_found", "no such route"))
 	})
@@ -230,12 +252,14 @@ type sessionView struct {
 	StartingFunds int64     `json:"starting_funds"`
 	MerchantFunds int64     `json:"merchant_starting_funds"`
 	FeePercent    int64     `json:"fee_percent"`
+	WebhookMode   string    `json:"webhook_receiver_mode,omitempty"`
 	Notice        string    `json:"notice"`
 }
 
 func (s *server) sessionView(sess store.Session) sessionView {
 	return sessionView{ID: sess.ID, ExpiresAt: sess.ExpiresAt, PaymentsUsed: sess.Payments, PaymentsLimit: s.sandbox.MaxPayments,
-		Unit: payment.Unit, StartingFunds: s.sandbox.Funds, MerchantFunds: s.sandbox.MerchantFunds, FeePercent: payment.FeePercent, Notice: Notice}
+		Unit: payment.Unit, StartingFunds: s.sandbox.Funds, MerchantFunds: s.sandbox.MerchantFunds, FeePercent: payment.FeePercent,
+		WebhookMode: sess.WebhookMode, Notice: Notice}
 }
 
 func (s *server) openSession(w http.ResponseWriter, r *http.Request) {
@@ -319,12 +343,12 @@ func (s *server) confirm(ctx context.Context, tx pgx.Tx, p store.Payment) (store
 		return p, newError(http.StatusConflict, typeConflict, "invalid_status",
 			"only a payment in requires_confirmation can be confirmed; this one is "+string(p.Status))
 	}
-	p, err := store.Transition(ctx, tx, p.ID, payment.RequiresConfirmation, payment.Processing, "confirmed", "", nil)
+	p, err := s.store.Transition(ctx, tx, p.ID, payment.RequiresConfirmation, payment.Processing, "confirmed", "", nil)
 	if errors.Is(err, store.ErrStaleStatus) {
 		return p, errStale
 	}
-	if err == nil && s.saga != nil {
-		err = s.saga.StartPayment(ctx, tx, p)
+	if err == nil && s.Saga != nil {
+		err = s.Saga.StartPayment(ctx, tx, p)
 	}
 	return p, err
 }
@@ -373,8 +397,8 @@ func (s *server) refundPayment(ctx context.Context, tx pgx.Tx, sess store.Sessio
 		}
 		return 0, nil, err
 	}
-	if s.saga != nil {
-		if err = s.saga.StartRefund(ctx, tx, p); err != nil {
+	if s.Saga != nil {
+		if err = s.Saga.StartRefund(ctx, tx, p); err != nil {
 			return 0, nil, err
 		}
 	}

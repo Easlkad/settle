@@ -5,8 +5,9 @@ go 1.27.0
 toolchain go1.27.2
 
 require (
-	conveyor v0.0.0-00010101000000-000000000000
+	conveyor v0.0.0
 	github.com/Easlkad/quorum v0.0.0
+	github.com/Easlkad/relay v0.0.0
 	github.com/jackc/pgx/v5 v5.11.0
 )
 
@@ -31,3 +32,5 @@ require (
 replace github.com/Easlkad/quorum => ../quorum
 
 replace conveyor => ../conveyor
+
+replace github.com/Easlkad/relay => ../relay

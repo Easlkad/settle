@@ -18,15 +18,19 @@ import (
 
 	"conveyor"
 
+	"github.com/Easlkad/relay/delivery"
+	rstore "github.com/Easlkad/relay/store"
 	"github.com/Easlkad/settle/api"
 	"github.com/Easlkad/settle/bank"
 	"github.com/Easlkad/settle/internal/ledgertest"
 	"github.com/Easlkad/settle/internal/testdb"
 	"github.com/Easlkad/settle/ledger"
 	"github.com/Easlkad/settle/payment"
+	"github.com/Easlkad/settle/reconcile"
 	"github.com/Easlkad/settle/saga"
 	"github.com/Easlkad/settle/sandbox"
 	"github.com/Easlkad/settle/store"
+	"github.com/Easlkad/settle/webhook"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -34,7 +38,10 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := store.Migrate(ctx, pool); err != nil {
 		return err
 	}
-	return conveyor.Migrate(ctx, pool)
+	if err := conveyor.Migrate(ctx, pool); err != nil {
+		return err
+	}
+	return webhook.Migrate(ctx, pool)
 }
 
 // crasher fails a payment's step at a point, once. errFreeze makes the step
@@ -92,16 +99,29 @@ type env struct {
 	cfg     sandbox.Config
 	pool    *pgxpool.Pool
 	st      *store.Store
+	sb      *sandbox.Manager
 	lc      *ledger.Client
 	cluster *ledgertest.Cluster
 	enqueue *conveyor.Client
 	sg      *saga.Saga
+	hub     *webhook.Hub
+	rec     *reconcile.Reconciler
 	crash   *crasher
 	url     string
+	hooks   string
 	logger  *slog.Logger
 
 	mu       sync.Mutex
 	sessions []string
+}
+
+// testHooks delivers fast: six attempts within about a second and a half.
+var testHooks = delivery.Config{
+	Policy: delivery.Policy{Schedule: []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
+		300 * time.Millisecond, 400 * time.Millisecond}, Timeout: 300 * time.Millisecond},
+	Breaker: rstore.Breaker{Threshold: 5, Cooldown: 300 * time.Millisecond, MaxCooldown: time.Second},
+	Conveyor: conveyor.Config{PollInterval: 5 * time.Millisecond, RetryBase: 10 * time.Millisecond, RetryMax: 100 * time.Millisecond,
+		RescueInterval: 10 * time.Millisecond},
 }
 
 func setup(t *testing.T, cfg sandbox.Config) *env {
@@ -110,19 +130,41 @@ func setup(t *testing.T, cfg sandbox.Config) *env {
 		crash: &crasher{points: map[[2]string]error{}, thaw: make(chan struct{})}, logger: slog.New(slog.DiscardHandler)}
 	e.st = store.New(e.pool)
 	e.lc = ledger.New(e.cluster.Nodes, ledgertest.Token, 8)
-	sb := sandbox.New(e.st, e.lc, cfg, e.logger)
-	if err := sb.Setup(context.Background()); err != nil {
+	e.sb = sandbox.New(e.st, e.lc, cfg, e.logger)
+	if err := e.sb.Setup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	bankSrv := httptest.NewServer(bank.NewServer(e.pool, bank.Config{Slow: 50 * time.Millisecond, Hang: 10 * time.Second}).Handler())
 	t.Cleanup(bankSrv.Close)
+
+	// The receiver's address is needed before its handler exists.
+	var receiver http.Handler
+	hooksSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { receiver.ServeHTTP(w, r) }))
+	e.hooks = "http://" + hooksSrv.Listener.Addr().String()
+	hooksCfg := testHooks
+	hooksCfg.Logger = e.logger
 	var err error
+	if e.hub, err = webhook.New(e.pool, e.hooks, hooksCfg); err != nil {
+		t.Fatal(err)
+	}
+	rc := e.hub.Receiver(e.logger)
+	rc.Hang = 2 * time.Second
+	receiver = rc.Handler()
+	hooksSrv.Start()
+	t.Cleanup(hooksSrv.Close)
+	e.st.Outbox, e.sb.Webhooks = e.hub.Publish, e.hub
+	ctx, cancel := context.WithCancel(context.Background())
+	hubDone := make(chan struct{})
+	go func() { e.hub.Run(ctx); close(hubDone) }()
+	t.Cleanup(func() { cancel(); <-hubDone })
+	e.rec = reconcile.New(e.sb, e.hub, e.logger)
+
 	if e.enqueue, err = conveyor.NewClient(e.pool, nil, conveyor.Config{Logger: e.logger}); err != nil {
 		t.Fatal(err)
 	}
 	e.sg = saga.New(e.enqueue, e.st, e.lc, bank.NewClient(bankSrv.URL, 300*time.Millisecond),
 		saga.Config{LedgerTimeout: time.Second, MaxAttempts: 1000, Crash: e.crash.at}, e.logger)
-	apiSrv := httptest.NewServer(api.New(sb, e.sg, e.logger))
+	apiSrv := httptest.NewServer(api.New(e.sb, e.logger, api.Options{Saga: e.sg, Webhooks: e.hub, Reconciler: e.rec, ReconcileCooldown: time.Minute}))
 	t.Cleanup(apiSrv.Close)
 	e.url = apiSrv.URL
 	t.Cleanup(func() { close(e.crash.thaw) })
@@ -341,12 +383,92 @@ func (e *env) checkBooks() {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var state string
 		var n int
 		rows.Scan(&state, &n)
 		e.t.Errorf("%d workflows %s", n, state)
+	}
+	rows.Close()
+	e.checkWebhooks()
+	if rep := e.reconcile(); !rep.Clean || len(rep.Findings) > 0 {
+		e.t.Errorf("reconciliation is not clean: %+v", rep)
+	}
+}
+
+func (e *env) reconcile() reconcile.Report {
+	e.t.Helper()
+	rep, err := e.rec.Run(context.Background(), reconcile.TriggerManual)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return rep
+}
+
+// checkWebhooks holds every session's events against its payments, one
+// per outcome, and waits for each to be delivered: verified and acted on
+// by the session's receiver exactly once.
+func (e *env) checkWebhooks() {
+	e.t.Helper()
+	ctx := context.Background()
+	for _, ses := range e.sessions {
+		events, err := e.st.Events(ctx, ses, "", 100)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		got := map[string]map[string]int{}
+		for _, ev := range events {
+			if got[ev.PaymentID] == nil {
+				got[ev.PaymentID] = map[string]int{}
+			}
+			got[ev.PaymentID][ev.Type]++
+		}
+		ps, err := e.st.Payments(ctx, ses, 100)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		for _, p := range ps {
+			want := map[payment.Status][]string{payment.Succeeded: {store.EventSucceeded}, payment.Failed: {store.EventFailed},
+				payment.Refunded: {store.EventSucceeded, store.EventRefunded}}[p.Status]
+			types := got[p.ID]
+			for _, typ := range want {
+				if types[typ] != 1 {
+					e.t.Errorf("payment %s (%s): %d %s events", p.ID, p.Status, types[typ], typ)
+				}
+			}
+			for typ, n := range types {
+				if typ != store.EventRefundFailed && !slices.Contains(want, typ) {
+					e.t.Errorf("payment %s (%s): %d %s events", p.ID, p.Status, n, typ)
+				}
+			}
+			failedRefunds := 0
+			for _, step := range e.timeline(p.ID) {
+				if step == "refund_failed" {
+					failedRefunds++
+				}
+			}
+			if types[store.EventRefundFailed] != failedRefunds {
+				e.t.Errorf("payment %s: %d refunds failed, %d events say so", p.ID, failedRefunds, types[store.EventRefundFailed])
+			}
+		}
+		var unprocessed, undelivered, processed int
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			err := e.pool.QueryRow(ctx, `SELECT
+				(SELECT count(*) FROM settle_events ev WHERE ev.session_id = $1 AND NOT EXISTS (SELECT 1 FROM settle_webhook_inbox i
+					WHERE i.session_id = $1 AND i.event_id = ev.public_id AND i.outcome = 'processed')),
+				(SELECT count(*) FROM relay_deliveries d JOIN settle_sessions s ON d.endpoint_id = s.webhook_endpoint_id
+					WHERE s.id = $1 AND d.state <> 'succeeded'),
+				(SELECT count(*) FROM settle_webhook_inbox WHERE session_id = $1 AND outcome = 'processed')`, ses).Scan(&unprocessed, &undelivered, &processed)
+			if err != nil {
+				e.t.Fatal(err)
+			}
+			if unprocessed == 0 && undelivered == 0 || time.Now().After(deadline) {
+				break
+			}
+		}
+		if unprocessed != 0 || undelivered != 0 || processed != len(events) {
+			e.t.Errorf("session %s: %d events, %d not acted on, %d deliveries unfinished, %d acted on", ses, len(events), unprocessed, undelivered, processed)
+		}
 	}
 }
 
@@ -582,6 +704,32 @@ func TestLeaderStopsAndWorkerDies(t *testing.T) {
 		key, _ := e.open()
 		keys = append(keys, key)
 	}
+	// Reconciliation runs all along. Nothing is wrong, only under way:
+	// it must find nothing and touch nothing.
+	var runs, unfinished atomic.Int64
+	quiet := make(chan struct{})
+	reconciled := make(chan []reconcile.Finding, 1)
+	go func() {
+		var found []reconcile.Finding
+		defer func() { reconciled <- found }()
+		for {
+			select {
+			case <-quiet:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			rep, err := e.rec.Run(context.Background(), reconcile.TriggerSchedule)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			runs.Add(1)
+			if rep.Error != nil {
+				unfinished.Add(1)
+			}
+			found = append(found, rep.Findings...)
+		}
+	}()
 	chaos := make(chan struct{})
 	go func() {
 		defer close(chaos)
@@ -642,6 +790,11 @@ func TestLeaderStopsAndWorkerDies(t *testing.T) {
 			}
 		}
 	}
+	close(quiet)
+	if found := <-reconciled; len(found) > 0 {
+		t.Errorf("reconciliation during the chaos found %+v", found)
+	}
+	t.Logf("%d reconciliations during the chaos, %d cut short by the ledger", runs.Load(), unfinished.Load())
 	e.cluster.Converged()
 	e.checkBooks()
 	var failed, expired int

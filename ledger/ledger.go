@@ -28,6 +28,7 @@ type (
 	Query         = qledger.Query
 	Answer        = qledger.Answer
 	Sums          = qledger.Sums
+	State         = qledger.State
 )
 
 const (
@@ -36,6 +37,11 @@ const (
 	Pending                    = qledger.Pending
 	PostPending                = qledger.PostPending
 	VoidPending                = qledger.VoidPending
+
+	// Where a pending transfer stands.
+	Open   = qledger.Open
+	Posted = qledger.Posted
+	Voided = qledger.Voided
 
 	ExceedsCredits  = qledger.ExceedsCredits
 	PendingNotFound = qledger.PendingNotFound
@@ -197,4 +203,40 @@ func (c *Client) Nodes(ctx context.Context) map[raft.ID]cluster.Status {
 		}
 	}
 	return out
+}
+
+// OpenTransfers lists every pending transfer neither posted nor voided
+// whose ID starts with prefix, in the order they were made.
+func (c *Client) OpenTransfers(ctx context.Context, prefix string) ([]Transfer, error) {
+	var out []Transfer
+	var after uint64
+	for {
+		a, err := c.Query(ctx, Query{Kind: qledger.ListTransfers, Prefix: prefix, AfterSeq: after, Limit: MaxList, OpenOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a.Transfers...)
+		if len(a.Transfers) < MaxList {
+			return out, nil
+		}
+		after = a.Transfers[len(a.Transfers)-1].Seq
+	}
+}
+
+// ListAccounts lists every account whose ID starts with prefix, in ID
+// order.
+func (c *Client) ListAccounts(ctx context.Context, prefix string) ([]Account, error) {
+	var out []Account
+	after := ""
+	for {
+		a, err := c.Query(ctx, Query{Kind: qledger.ListAccounts, Prefix: prefix, After: after, Limit: MaxList})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a.Accounts...)
+		if len(a.Accounts) < MaxList {
+			return out, nil
+		}
+		after = a.Accounts[len(a.Accounts)-1].ID
+	}
 }

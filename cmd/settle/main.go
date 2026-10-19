@@ -4,9 +4,10 @@
 //
 // DATABASE_URL names the Postgres database (its search_path picks the
 // schema) and SETTLE_LEDGER_TOKEN is the token the ledger nodes require.
-// Migrations, settle's and conveyor's, run at start. The same process runs
-// the payment sagas on conveyor and the sandbox bank, which listens on a
-// loopback address of its own.
+// Migrations, settle's, conveyor's and relay's, run at start. The same
+// process runs the payment sagas on conveyor, webhook delivery on relay,
+// the periodic reconciliation, and the sandbox bank and webhook receiver,
+// each on a loopback address of its own.
 package main
 
 import (
@@ -30,9 +31,11 @@ import (
 	"github.com/Easlkad/settle/api"
 	"github.com/Easlkad/settle/bank"
 	"github.com/Easlkad/settle/ledger"
+	"github.com/Easlkad/settle/reconcile"
 	"github.com/Easlkad/settle/saga"
 	"github.com/Easlkad/settle/sandbox"
 	"github.com/Easlkad/settle/store"
+	"github.com/Easlkad/settle/webhook"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -46,13 +49,16 @@ func main() {
 
 func run(logger *slog.Logger) error {
 	var (
-		addr       = flag.String("addr", ":8089", "listen address")
-		ledgerFlag = flag.String("ledger", "", "every ledger node as id=url, comma separated")
-		sessions   = flag.Int("ledger-sessions", 8, "concurrent ledger sessions")
-		sweepEvery = flag.Duration("sweep", 30*time.Second, "how often expired sessions are closed")
-		bankAddr   = flag.String("bank-addr", "127.0.0.1:8090", "the sandbox bank's listen address; keep it loopback")
-		bankWait   = flag.Duration("bank-timeout", 3*time.Second, "how long a bank call waits for an answer")
-		workers    = flag.Int("workers", 16, "saga steps run at once")
+		addr           = flag.String("addr", ":8089", "listen address")
+		ledgerFlag     = flag.String("ledger", "", "every ledger node as id=url, comma separated")
+		sessions       = flag.Int("ledger-sessions", 8, "concurrent ledger sessions")
+		sweepEvery     = flag.Duration("sweep", 30*time.Second, "how often expired sessions are closed")
+		bankAddr       = flag.String("bank-addr", "127.0.0.1:8090", "the sandbox bank's listen address; keep it loopback")
+		bankWait       = flag.Duration("bank-timeout", 3*time.Second, "how long a bank call waits for an answer")
+		workers        = flag.Int("workers", 16, "saga steps run at once")
+		hooksAddr      = flag.String("hooks-addr", "127.0.0.1:8091", "the sandbox webhook receiver's listen address; keep it loopback")
+		reconcileEvery = flag.Duration("reconcile", time.Minute, "how often the books are reconciled")
+		cooldown       = flag.Duration("reconcile-cooldown", 10*time.Second, "how soon after a run visitors may ask for another")
 	)
 	flag.Parse()
 	nodes, err := parseNodes(*ledgerFlag)
@@ -73,6 +79,9 @@ func run(logger *slog.Logger) error {
 	if err = conveyor.Migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrate conveyor: %w", err)
 	}
+	if err = webhook.Migrate(ctx, pool); err != nil {
+		return fmt.Errorf("migrate relay: %w", err)
+	}
 	st := store.New(pool)
 	lc := ledger.New(nodes, os.Getenv("SETTLE_LEDGER_TOKEN"), *sessions)
 	sb := sandbox.New(st, lc, sandbox.DefaultConfig, logger)
@@ -85,6 +94,23 @@ func run(logger *slog.Logger) error {
 	go bankSrv.Serve(bankLn)
 	defer bankSrv.Close()
 
+	// Every session's events go out through relay, to the session's own
+	// endpoint at the receiver, inside the transaction that records them.
+	hooksLn, err := net.Listen("tcp", *hooksAddr)
+	if err != nil {
+		return fmt.Errorf("webhook receiver: %w", err)
+	}
+	hooksCfg := webhook.DefaultConfig
+	hooksCfg.Logger = logger
+	hub, err := webhook.New(pool, "http://"+hooksLn.Addr().String(), hooksCfg)
+	if err != nil {
+		return err
+	}
+	st.Outbox, sb.Webhooks = hub.Publish, hub
+	hooksSrv := &http.Server{Handler: hub.Receiver(logger).Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go hooksSrv.Serve(hooksLn)
+	defer hooksSrv.Close()
+
 	// The API starts workflows through an enqueue-only client; cc runs them.
 	enqueue, err := conveyor.NewClient(pool, nil, conveyor.Config{Logger: logger})
 	if err != nil {
@@ -92,7 +118,8 @@ func run(logger *slog.Logger) error {
 	}
 	sg := saga.New(enqueue, st, lc, bank.NewClient("http://"+bankLn.Addr().String(), *bankWait), saga.DefaultConfig, logger)
 	var registry conveyor.Workers
-	if err = sg.Register(&registry); err != nil {
+	rec := reconcile.New(sb, hub, logger)
+	if err = errors.Join(sg.Register(&registry), rec.Register(&registry)); err != nil {
 		return err
 	}
 	cc, err := conveyor.NewClient(pool, &registry, conveyor.Config{
@@ -113,6 +140,16 @@ func run(logger *slog.Logger) error {
 		}
 	}
 	go sb.Run(ctx, *sweepEvery)
+	if err = cc.UpsertPeriodic(ctx, reconcile.Periodic(saga.Queue, "@every "+reconcileEvery.String())); err != nil {
+		return err
+	}
+	go func() {
+		err := hub.Run(ctx)
+		if ctx.Err() == nil {
+			logger.Error("webhook delivery stopped", "err", err)
+			stop()
+		}
+	}()
 	conveyorDone := make(chan error, 1)
 	go func() {
 		err := cc.Run(ctx)
@@ -125,7 +162,7 @@ func run(logger *slog.Logger) error {
 	}()
 
 	mux := http.NewServeMux()
-	mux.Handle("/v1/", api.New(sb, sg, logger))
+	mux.Handle("/v1/", api.New(sb, logger, api.Options{Saga: sg, Webhooks: hub, Reconciler: rec, ReconcileCooldown: *cooldown}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()

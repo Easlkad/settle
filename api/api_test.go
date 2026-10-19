@@ -71,7 +71,7 @@ func setup(t *testing.T, cfg sandbox.Config, saga *fakeSaga) *env {
 	if saga != nil {
 		s = saga
 	}
-	srv := httptest.NewServer(api.New(sb, s, logger))
+	srv := httptest.NewServer(api.New(sb, logger, api.Options{Saga: s}))
 	t.Cleanup(srv.Close)
 	return &env{t: t, url: srv.URL, sb: sb, st: st, ledger: lc, saga: saga}
 }
@@ -149,7 +149,7 @@ func (e *env) want(r response, status int, code string) {
 func (e *env) finish(id string, from, to payment.Status) {
 	e.t.Helper()
 	err := e.st.Tx(context.Background(), func(tx pgx.Tx) error {
-		_, err := store.Transition(context.Background(), tx, id, from, to, "test", "", nil)
+		_, err := e.st.Transition(context.Background(), tx, id, from, to, "test", "", nil)
 		return err
 	})
 	if err != nil {
