@@ -76,11 +76,12 @@ type Config struct {
 	LedgerTimeout time.Duration
 }
 
-// DefaultConfig is the public sandbox's: one hour, 50 payments, 500
-// sessions, 10,000.00 credits for the customer and 1,000.00 for the
-// merchant.
+// DefaultConfig is the public sandbox's: one hour, 50 payments, 100
+// sessions (what three small ledger nodes hold: about 4 KB a payment, and
+// every open panel polls the leader), 10,000.00 credits for the customer and
+// 1,000.00 for the merchant.
 var DefaultConfig = Config{
-	TTL: time.Hour, MaxSessions: 500, MaxPayments: 50, Funds: 10_000 * payment.MinorUnits,
+	TTL: time.Hour, MaxSessions: 100, MaxPayments: 50, Funds: 10_000 * payment.MinorUnits,
 	MerchantFunds: 1_000 * payment.MinorUnits, Grace: time.Minute, LedgerTimeout: 10 * time.Second,
 }
 
