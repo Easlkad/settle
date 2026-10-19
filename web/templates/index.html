@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>settle · sandbox payment API</title>
+<meta name="description" content="A sandbox payment API on its own job queue, Raft ledger and webhook delivery. Play money only.">
+<link rel="icon" href="{{asset "favicon.svg"}}">
+<link rel="stylesheet" href="{{asset "settle.css"}}">
+<script src="{{asset "settle.js"}}" defer></script>
+</head>
+<body data-faults="{{.Faults}}" data-fee="{{.FeePercent}}">
+<div class="notice" role="note">{{.Notice}}</div>
+<header class="wrap top">
+  <a class="brand" href="/">settle<span>/sandbox</span></a>
+  <nav>
+    <a href="#console">console</a><a href="#payments">payments</a><a href="#ledger">ledger</a><a href="#webhooks">webhooks</a><a href="#faults">break it</a>
+    {{with .SiteURL}}<a href="{{.}}/projects/settle">about</a>{{end}}
+  </nav>
+</header>
+
+<main class="wrap">
+<section class="intro">
+  <h1>A payment API you can try to break</h1>
+  <p>settle takes payments and refunds in play money. Underneath it are engines of my own: each payment is a saga on a job queue, balances live only in a double-entry ledger replicated with Raft, events reach your webhook through a delivery service, and a reconciler compares the three every minute.</p>
+  <p>Open a session, pay, then break things: time the bank out, kill the ledger's leader in the middle of a payment, send the same request twice. No money is lost and nothing is charged twice.</p>
+  <div id="start" class="start">
+    <button id="open" class="primary" type="button">Open a sandbox session</button>
+    <p class="muted small">You get a test API key, a customer with {{credits .Funds}} credits, a merchant with {{credits .MerchantFunds}}, a webhook endpoint and up to {{.MaxPayments}} payments, for {{minutes .TTL}} minutes. No sign-up; everything is deleted when the session ends. The fee is {{.FeePercent}}%.</p>
+    <p id="start-error" class="bad" hidden></p>
+  </div>
+  <noscript><p class="bad">The panel needs JavaScript. The API works without it: <code>curl -X POST {{"/v1/sessions"}}</code>.</p></noscript>
+</section>
+
+<div id="app" hidden>
+<section class="session card" aria-label="Your session">
+  <div><span class="label">session</span> <code id="ses-id"></code></div>
+  <div><span class="label">key</span> <code id="ses-key"></code> <button type="button" class="link" id="key-show">show</button> <button type="button" class="link" id="key-copy">copy export</button></div>
+  <div><span class="label">ends in</span> <span id="ses-left"></span></div>
+  <div><span class="label">payments</span> <span id="ses-used"></span></div>
+  <div><button type="button" class="link" id="ses-new">new session</button></div>
+</section>
+<p id="ended" class="flash bad" hidden>This session has ended. <button type="button" class="link" id="ses-reopen">Open a new one</button></p>
+
+<div class="cols">
+<section id="console" class="panel">
+  <h2>1 · API console</h2>
+  <p class="muted small">Every request this page makes is a plain call to the API. Pick a template, edit it, send it. Send it again with the same <code>Idempotency-Key</code>: same answer, one payment.</p>
+  <div class="chips" id="templates"></div>
+  <form id="req" class="req" autocomplete="off">
+    <div class="row">
+      <select id="req-method" aria-label="Method"><option>GET</option><option>POST</option></select>
+      <input id="req-path" aria-label="Path" spellcheck="false">
+    </div>
+    <label>Idempotency-Key
+      <span class="row"><input id="req-key" spellcheck="false" placeholder="none"><button type="button" id="req-newkey">new key</button></span>
+    </label>
+    <label>Body <span class="muted small">JSON; no card data: the API refuses it</span>
+      <textarea id="req-body" rows="6" spellcheck="false"></textarea>
+    </label>
+    <div class="chips" id="scenarios" aria-label="Bank scenario">
+      <span class="muted small">scenario:</span>{{range .Scenarios}}<button type="button" class="chip" data-scenario="{{.}}">{{.}}</button>{{end}}
+    </div>
+    <div class="row"><button type="submit" class="primary">Send</button><span id="req-hint" class="muted small"></span></div>
+  </form>
+  <h3>curl</h3>
+  <pre id="curl" class="code"></pre>
+  <h3>Response <span id="res-status" class="muted"></span></h3>
+  <pre id="res-body" class="code res">Nothing sent yet.</pre>
+  <h3>Requests</h3>
+  <ol id="log" class="log"></ol>
+</section>
+
+<section id="payments" class="panel">
+  <h2>2 · Payments</h2>
+  <p class="muted small">Each confirmed payment is a saga: open → hold in the ledger → charge at the bank → capture. A failure compensates in reverse. Click one for its timeline.</p>
+  <div class="scroll"><table class="list" id="pay-list">
+    <thead><tr><th>payment</th><th>amount</th><th>scenario</th><th>status</th></tr></thead><tbody></tbody>
+  </table></div>
+  <p id="pay-empty" class="muted">No payments yet. Send one from the console.</p>
+  <div id="pay-detail" class="detail" hidden>
+    <h3><code id="pd-id"></code> <span id="pd-status" class="status"></span></h3>
+    <p id="pd-summary" class="muted small"></p>
+    <div class="row" id="pd-actions"></div>
+    <ol id="pd-timeline" class="timeline"></ol>
+  </div>
+</section>
+</div>
+
+<section id="ledger" class="panel">
+  <h2>3 · Ledger</h2>
+  <p class="muted small">Balances live only here, in a three-node Raft cluster: a payment first reserves (pending), then posts or voids. Every read is linearizable.</p>
+  <div class="ledger-top">
+    <div class="balances" id="balances"></div>
+    <div class="sum card" id="sum"><span class="label">credits − debits, whole ledger</span><b id="sum-value">…</b><span id="sum-detail" class="muted small"></span></div>
+  </div>
+  <h3>Nodes <span id="lead" class="muted"></span></h3>
+  <div class="nodes" id="nodes"></div>
+  <h3>Your transfers <span class="muted small">newest first</span></h3>
+  <div class="scroll"><table class="list" id="transfers">
+    <thead><tr><th>id</th><th>from → to</th><th>amount</th><th>kind</th><th>note</th></tr></thead><tbody></tbody>
+  </table></div>
+</section>
+
+<div class="cols">
+<section id="webhooks" class="panel">
+  <h2>4 · Webhooks</h2>
+  <p class="muted small">payment.succeeded, failed, refunded and refund_failed go out signed, through the delivery service, to a receiver inside this server that checks the signature and handles each event once. Break it and watch the retries.</p>
+  <dl class="kv" id="wh-endpoint"></dl>
+  <div class="row modes" id="wh-modes" role="group" aria-label="Receiver mode">
+    <span class="label">receiver</span>
+    <button type="button" data-mode="ok">ok: 200</button>
+    <button type="button" data-mode="fail">fail: 500</button>
+    <button type="button" data-mode="hang">hang: never answers</button>
+  </div>
+  <h3>Deliveries</h3>
+  <ol id="wh-deliveries" class="deliveries"></ol>
+  <p id="wh-none" class="muted small">No events yet.</p>
+  <h3>Received</h3>
+  <div class="scroll"><table class="list" id="wh-received">
+    <thead><tr><th>event</th><th>signature</th><th>outcome</th><th>at</th></tr></thead><tbody></tbody>
+  </table></div>
+</section>
+
+<section id="faults" class="panel">
+  <h2>5 · Break it</h2>
+  <p class="muted small">Each button runs one fault. Afterwards, check the verdict below and run the reconciliation: it compares payments, the ledger and the bank's own records.</p>
+  <div class="faults">
+    <div class="fault card"><h3>The bank times out</h3><p class="small">The bank charges but never answers. Did it charge? settle asks it, by reference, and goes on from the answer.</p><button type="button" data-fault="timeout">Pay with bank_timeout</button></div>
+    <div class="fault card"><h3>Kill the ledger leader mid-payment</h3><p class="small">Starts a slow payment and, once its hold is placed, kills the ledger node leading the cluster. A new leader is elected; the payment still settles once.</p><button type="button" data-fault="leader"{{if not .Faults}} disabled{{end}}>Pay and kill the leader</button><p class="muted small" id="leader-cooldown"></p></div>
+    <div class="fault card"><h3>Same request, twice at once</h3><p class="small">Two identical requests with one Idempotency-Key, sent together. One makes the payment; the other waits for it and gets the same answer.</p><button type="button" data-fault="twice">Send twice</button></div>
+    <div class="fault card"><h3>Same key, other request</h3><p class="small">Reusing a key for a different body is refused, not silently replayed.</p><button type="button" data-fault="reuse">Reuse a key</button></div>
+    <div class="fault card"><h3>Webhook receiver fails</h3><p class="small">The receiver answers 500 to everything for a while; deliveries back off and retry, then arrive once it recovers.</p><button type="button" data-fault="hooks">Break the receiver</button></div>
+  </div>
+  <div id="fault-result" class="flash" hidden></div>
+  <h3>Verdict</h3>
+  <ul class="verdict" id="verdict"></ul>
+  <div class="row"><button type="button" class="primary" id="reconcile">Reconcile now</button><span id="rec-hint" class="muted small"></span></div>
+  <div id="report" class="report"></div>
+</section>
+</div>
+</div>
+</main>
+
+<footer class="wrap foot">
+  <p>{{.Notice}} Nothing here leaves this server: the bank and the webhook receiver are part of it. Times are your browser's.</p>
+  <p>The API: <code>POST /v1/sessions</code>, then with <code>Authorization: Bearer &lt;key&gt;</code>: <code>/v1/payments</code>, <code>/v1/payments/{id}</code>, <code>…/confirm</code>, <code>…/refund</code>, <code>/v1/balance</code>, <code>/v1/events</code>, <code>/v1/ledger</code>, <code>/v1/webhooks</code>, <code>/v1/reconciliation</code>{{if .Faults}}, <code>/v1/faults/ledger-leader</code>{{end}}.</p>
+  {{with .SiteURL}}<p>Part of <a href="{{.}}">{{.}}</a>, a live showcase of my projects.</p>{{end}}
+</footer>
+</body>
+</html>

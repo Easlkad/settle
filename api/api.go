@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Easlkad/settle/fault"
 	"github.com/Easlkad/settle/ledger"
 	"github.com/Easlkad/settle/payment"
 	"github.com/Easlkad/settle/reconcile"
@@ -56,6 +57,10 @@ type Options struct {
 	// at most once every ReconcileCooldown across all sessions.
 	Reconciler        *reconcile.Reconciler
 	ReconcileCooldown time.Duration
+	// Faults kills the ledger's leader in the middle of a payment, once
+	// the payment's hold is placed, waiting for that up to FaultWait.
+	Faults    *fault.Ledger
+	FaultWait time.Duration
 }
 
 type server struct {
@@ -86,6 +91,10 @@ func New(sb *sandbox.Manager, logger *slog.Logger, o Options) http.Handler {
 	route("/v1/payments/{id}/refund", map[string]http.HandlerFunc{"POST": s.auth(s.mutate(s.refundPayment))})
 	route("/v1/balance", map[string]http.HandlerFunc{"GET": s.auth(s.balance)})
 	route("/v1/events", map[string]http.HandlerFunc{"GET": s.auth(s.listEvents)})
+	route("/v1/ledger", map[string]http.HandlerFunc{"GET": s.auth(s.ledger)})
+	if o.Faults != nil {
+		route("/v1/faults/ledger-leader", map[string]http.HandlerFunc{"POST": s.auth(s.killLeader)})
+	}
 	if o.Webhooks != nil {
 		route("/v1/webhooks", map[string]http.HandlerFunc{"GET": s.auth(s.webhooks)})
 		route("/v1/webhooks/receiver", map[string]http.HandlerFunc{"POST": s.auth(s.mutate(s.setReceiver))})
@@ -156,13 +165,9 @@ type mutation func(ctx context.Context, tx pgx.Tx, sess store.Session, r *http.R
 
 func (s *server) mutate(fn mutation) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
-		if err != nil {
-			writeError(w, errBodyTooLarge)
-			return
-		}
-		if hasCardData(body) {
-			writeError(w, errCardData)
+		body, e := readBody(w, r)
+		if e != nil {
+			writeError(w, e)
 			return
 		}
 		key := r.Header.Get("Idempotency-Key")
@@ -179,7 +184,7 @@ func (s *server) mutate(fn mutation) http.HandlerFunc {
 			response []byte
 			replayed bool
 		)
-		err = s.store.Tx(r.Context(), func(tx pgx.Tx) error {
+		err := s.store.Tx(r.Context(), func(tx pgx.Tx) error {
 			if key != "" {
 				st, err := s.store.ClaimIdempotency(r.Context(), tx, sess.ID, key, sum[:])
 				if err != nil {
@@ -222,7 +227,7 @@ func (s *server) mutate(fn mutation) http.HandlerFunc {
 			}
 			return nil
 		})
-		var e *Error
+		e = nil
 		switch {
 		case errors.As(err, &e):
 			writeError(w, e)
@@ -262,14 +267,23 @@ func (s *server) sessionView(sess store.Session) sessionView {
 		WebhookMode: sess.WebhookMode, Notice: Notice}
 }
 
-func (s *server) openSession(w http.ResponseWriter, r *http.Request) {
+// readBody reads a request's body, refusing one too large or carrying
+// card data.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, *Error) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
-		writeError(w, errBodyTooLarge)
-		return
+		return nil, errBodyTooLarge
 	}
 	if hasCardData(body) {
-		writeError(w, errCardData)
+		return nil, errCardData
+	}
+	return body, nil
+}
+
+func (s *server) openSession(w http.ResponseWriter, r *http.Request) {
+	body, e := readBody(w, r)
+	if e != nil {
+		writeError(w, e)
 		return
 	}
 	if _, e := parseObject(body); e != nil {

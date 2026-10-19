@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/Easlkad/quorum/cluster"
 	qledger "github.com/Easlkad/quorum/ledger"
@@ -194,9 +196,17 @@ func (c *Client) Sums(ctx context.Context) (Sums, error) {
 	return a.Sums, err
 }
 
+// NodeStatus is what a node says about itself.
+type NodeStatus = cluster.Status
+
+// IDs returns the nodes' IDs in order.
+func (c *Client) IDs() []raft.ID {
+	return slices.Sorted(maps.Keys(c.nodes))
+}
+
 // Nodes returns the status of every node that answers.
-func (c *Client) Nodes(ctx context.Context) map[raft.ID]cluster.Status {
-	out := map[raft.ID]cluster.Status{}
+func (c *Client) Nodes(ctx context.Context) map[raft.ID]NodeStatus {
+	out := map[raft.ID]NodeStatus{}
 	for id := range c.nodes {
 		if st, err := c.any.Status(ctx, id); err == nil {
 			out[id] = st
@@ -208,10 +218,20 @@ func (c *Client) Nodes(ctx context.Context) map[raft.ID]cluster.Status {
 // OpenTransfers lists every pending transfer neither posted nor voided
 // whose ID starts with prefix, in the order they were made.
 func (c *Client) OpenTransfers(ctx context.Context, prefix string) ([]Transfer, error) {
+	return c.listTransfers(ctx, prefix, true)
+}
+
+// ListTransfers lists every transfer whose ID starts with prefix, in the
+// order they were made.
+func (c *Client) ListTransfers(ctx context.Context, prefix string) ([]Transfer, error) {
+	return c.listTransfers(ctx, prefix, false)
+}
+
+func (c *Client) listTransfers(ctx context.Context, prefix string, openOnly bool) ([]Transfer, error) {
 	var out []Transfer
 	var after uint64
 	for {
-		a, err := c.Query(ctx, Query{Kind: qledger.ListTransfers, Prefix: prefix, AfterSeq: after, Limit: MaxList, OpenOnly: true})
+		a, err := c.Query(ctx, Query{Kind: qledger.ListTransfers, Prefix: prefix, AfterSeq: after, Limit: MaxList, OpenOnly: openOnly})
 		if err != nil {
 			return nil, err
 		}

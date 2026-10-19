@@ -5,10 +5,12 @@
 package ledgertest
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -165,4 +167,67 @@ func (c *Cluster) Converged() uint64 {
 	}
 	c.t.Fatalf("nodes did not converge: %+v", sts)
 	return 0
+}
+
+// Supervisors serves a stand-in for each node's supervisor (quorum
+// supervise), behind Token: POST /kill stops the node and starts it again
+// after restart, GET /process reports the node's ProcessStatus. It returns
+// each node's admin URL.
+func (c *Cluster) Supervisors(restart time.Duration) map[raft.ID]string {
+	var mu sync.Mutex
+	procs := map[raft.ID]*cluster.ProcessStatus{}
+	timers := map[raft.ID]*time.Timer{}
+	closed := false
+	c.t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		closed = true
+		for _, t := range timers {
+			t.Stop()
+		}
+	})
+	urls := map[raft.ID]string{}
+	for _, id := range c.IDs() {
+		procs[id] = &cluster.ProcessStatus{State: "running", PID: 1000 + int(id), Since: time.Now().UnixMilli()}
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /kill", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			p := procs[id]
+			if closed || p.State != "running" {
+				http.Error(w, "node is not running", http.StatusConflict)
+				return
+			}
+			c.StopNode(id)
+			now := time.Now()
+			*p = cluster.ProcessStatus{State: "killed", Restarts: p.Restarts, Since: now.UnixMilli(), RestartAt: now.Add(restart).UnixMilli()}
+			timers[id] = time.AfterFunc(restart, func() {
+				mu.Lock()
+				defer mu.Unlock()
+				if closed {
+					return
+				}
+				c.StartNode(id)
+				*p = cluster.ProcessStatus{State: "running", PID: p.PID + 1000, Restarts: p.Restarts + 1, Since: time.Now().UnixMilli()}
+			})
+			w.WriteHeader(http.StatusNoContent)
+		})
+		mux.HandleFunc("GET /process", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			p := *procs[id]
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(p)
+		})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+Token {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		}))
+		c.t.Cleanup(srv.Close)
+		urls[id] = srv.URL
+	}
+	return urls
 }

@@ -1,6 +1,11 @@
 // Command settle serves the sandbox payment API.
 //
-//	settle -addr :8089 -ledger 1=http://settle-ledger1:8080,2=http://settle-ledger2:8080,3=http://settle-ledger3:8080
+//	settle -addr :8089 -ledger 1=http://settle-ledger1:8080,2=http://settle-ledger2:8080,3=http://settle-ledger3:8080 \
+//	  -ledger-admin 1=http://settle-ledger1:8081,2=http://settle-ledger2:8081,3=http://settle-ledger3:8081
+//
+// The sandbox panel is served at /, the API under /v1/. With -ledger-admin,
+// naming the supervisor (quorum supervise) of each ledger node, visitors may
+// kill the ledger's leader in the middle of a payment.
 //
 // DATABASE_URL names the Postgres database (its search_path picks the
 // schema) and SETTLE_LEDGER_TOKEN is the token the ledger nodes require.
@@ -30,11 +35,13 @@ import (
 	"github.com/Easlkad/quorum/raft"
 	"github.com/Easlkad/settle/api"
 	"github.com/Easlkad/settle/bank"
+	"github.com/Easlkad/settle/fault"
 	"github.com/Easlkad/settle/ledger"
 	"github.com/Easlkad/settle/reconcile"
 	"github.com/Easlkad/settle/saga"
 	"github.com/Easlkad/settle/sandbox"
 	"github.com/Easlkad/settle/store"
+	"github.com/Easlkad/settle/web"
 	"github.com/Easlkad/settle/webhook"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -59,11 +66,25 @@ func run(logger *slog.Logger) error {
 		hooksAddr      = flag.String("hooks-addr", "127.0.0.1:8091", "the sandbox webhook receiver's listen address; keep it loopback")
 		reconcileEvery = flag.Duration("reconcile", time.Minute, "how often the books are reconciled")
 		cooldown       = flag.Duration("reconcile-cooldown", 10*time.Second, "how soon after a run visitors may ask for another")
+		adminFlag      = flag.String("ledger-admin", "", "every ledger node's supervisor as id=url, comma separated; empty disables killing the leader")
+		faultCooldown  = flag.Duration("fault-cooldown", 30*time.Second, "how soon after one kill of the ledger leader visitors may make another")
+		siteURL        = flag.String("site", "", "the showcase site the panel links to")
 	)
 	flag.Parse()
-	nodes, err := parseNodes(*ledgerFlag)
+	nodes, err := parseNodes("ledger", *ledgerFlag)
 	if err != nil {
 		return err
+	}
+	var admins map[raft.ID]string
+	if *adminFlag != "" {
+		if admins, err = parseNodes("ledger-admin", *adminFlag); err != nil {
+			return err
+		}
+		for id := range admins {
+			if _, ok := nodes[id]; !ok || len(admins) != len(nodes) {
+				return fmt.Errorf("-ledger-admin: want a supervisor for each of the %d ledger nodes", len(nodes))
+			}
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -162,7 +183,13 @@ func run(logger *slog.Logger) error {
 	}()
 
 	mux := http.NewServeMux()
-	mux.Handle("/v1/", api.New(sb, logger, api.Options{Saga: sg, Webhooks: hub, Reconciler: rec, ReconcileCooldown: *cooldown}))
+	opts := api.Options{Saga: sg, Webhooks: hub, Reconciler: rec, ReconcileCooldown: *cooldown, FaultWait: 5 * time.Second}
+	if admins != nil {
+		opts.Faults = fault.New(lc, admins, os.Getenv("SETTLE_LEDGER_TOKEN"), *faultCooldown)
+	}
+	mux.Handle("/v1/", api.New(sb, logger, opts))
+	mux.Handle("/", web.New(logger, web.Options{Notice: api.Notice, Funds: sb.Funds, MerchantFunds: sb.MerchantFunds,
+		MaxPayments: sb.MaxPayments, TTL: sb.TTL, Faults: admins != nil, SiteURL: strings.TrimSuffix(*siteURL, "/")}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
@@ -192,16 +219,16 @@ func run(logger *slog.Logger) error {
 	return nil
 }
 
-func parseNodes(s string) (map[raft.ID]string, error) {
+func parseNodes(flagName, s string) (map[raft.ID]string, error) {
 	nodes := map[raft.ID]string{}
 	for item := range strings.SplitSeq(s, ",") {
 		idText, url, ok := strings.Cut(strings.TrimSpace(item), "=")
 		id, err := strconv.ParseUint(idText, 10, 64)
 		if !ok || err != nil || id == 0 || url == "" {
-			return nil, fmt.Errorf("-ledger: want id=url, got %q", item)
+			return nil, fmt.Errorf("-%s: want id=url, got %q", flagName, item)
 		}
 		if _, dup := nodes[raft.ID(id)]; dup {
-			return nil, fmt.Errorf("-ledger: node %d given twice", id)
+			return nil, fmt.Errorf("-%s: node %d given twice", flagName, id)
 		}
 		nodes[raft.ID(id)] = url
 	}

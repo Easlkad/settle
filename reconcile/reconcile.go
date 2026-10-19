@@ -96,6 +96,13 @@ type Totals struct {
 	Sum int64 `json:"sum"`
 }
 
+// TotalsOf shows the ledger's sums.
+func TotalsOf(s ledger.Sums) Totals {
+	return Totals{Accounts: s.Accounts, Transfers: s.Transfers, Open: s.Open, DebitsPosted: s.DebitsPosted,
+		CreditsPosted: s.CreditsPosted, DebitsPending: s.DebitsPending, CreditsPending: s.CreditsPending,
+		Sum: int64(s.CreditsPosted) - int64(s.DebitsPosted)}
+}
+
 // Checked counts what a run compared.
 type Checked struct {
 	Sessions       int     `json:"sessions"`
@@ -334,9 +341,7 @@ func (r *Reconciler) check(ctx context.Context, rep *Report) error {
 		return err
 	}
 	rep.Checked = Checked{Sessions: len(sessions), Payments: len(payments), BankOperations: ops, OpenTransfers: len(open),
-		LedgerAccounts: len(accounts), Endpoints: len(endpoints), Ledger: &Totals{Accounts: sums.Accounts, Transfers: sums.Transfers,
-			Open: sums.Open, DebitsPosted: sums.DebitsPosted, CreditsPosted: sums.CreditsPosted, DebitsPending: sums.DebitsPending,
-			CreditsPending: sums.CreditsPending, Sum: int64(sums.CreditsPosted) - int64(sums.DebitsPosted)}}
+		LedgerAccounts: len(accounts), Endpoints: len(endpoints), Ledger: new(TotalsOf(sums))}
 	if sums.DebitsPosted != sums.CreditsPosted || sums.DebitsPending != sums.CreditsPending {
 		rep.add(Finding{Kind: LedgerUnbalanced, Detail: fmt.Sprintf("posted debits %d, credits %d; pending debits %d, credits %d",
 			sums.DebitsPosted, sums.CreditsPosted, sums.DebitsPending, sums.CreditsPending)})
