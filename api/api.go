@@ -228,12 +228,14 @@ type sessionView struct {
 	PaymentsLimit int       `json:"payments_limit"`
 	Unit          string    `json:"unit"`
 	StartingFunds int64     `json:"starting_funds"`
+	MerchantFunds int64     `json:"merchant_starting_funds"`
+	FeePercent    int64     `json:"fee_percent"`
 	Notice        string    `json:"notice"`
 }
 
 func (s *server) sessionView(sess store.Session) sessionView {
 	return sessionView{ID: sess.ID, ExpiresAt: sess.ExpiresAt, PaymentsUsed: sess.Payments, PaymentsLimit: s.sandbox.MaxPayments,
-		Unit: payment.Unit, StartingFunds: s.sandbox.Funds, Notice: Notice}
+		Unit: payment.Unit, StartingFunds: s.sandbox.Funds, MerchantFunds: s.sandbox.MerchantFunds, FeePercent: payment.FeePercent, Notice: Notice}
 }
 
 func (s *server) openSession(w http.ResponseWriter, r *http.Request) {

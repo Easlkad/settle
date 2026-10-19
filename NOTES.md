@@ -1,16 +1,33 @@
 # NOTES — settle
 
 ## Durum (2026-10-19) — BURADA KALDIK
-Aşama 1 (Defter) ve Aşama 2 (Ödeme API'si) bitti, commit edildi. Push yok.
+Aşama 1 (Defter), 2 (Ödeme API'si) ve 3 (Saga + banka) bitti, commit edildi. Push yok.
 
-Sıradaki: **Aşama 3 (Saga + banka)**. Başlamadan kullanıcıya sorulacak alt kararlar (öneriler):
-- Ödeme defter akışı: hold `customer → bank` (pending) → banka onayı → post; sonra `bank → merchant` (tutar − ücret) + `bank → fees`. Ya da daha basit: hold doğrudan `customer → merchant`, ücret ayrı transfer.
-- Ücret oranı (öneri %2,9 değil, gerçek bir şirkete benzemeyen sabit oran, örn. %2 + 0 sabit).
-- Banka zaman aşımında saga: N kez "durum sorgula", sonuç hâlâ yoksa? (öneri: sorgu cevap verene kadar backoff ile retry; banka sorguda her zaman kesin cevap verir).
-- İade: banka iadesi + defterde ters transfer (`merchant → customer`), tüccar bakiyesi yetmezse? (öneri: iade reddedilir, `failure_code=insufficient_merchant_balance`).
-- conveyor `go 1.27` ister: settle'ın go.mod'u da 1.27'ye çıkacak.
+Sıradaki: **Aşama 4 (Webhook + mutabakat)**. Mutabakat şunları raporlamalı ya da düzeltmeli: takılı hold (açık pending transfer, ödeme final), bankada onaylı iade olup ödemenin `refunded` olmaması (iade `complete` adımı 200 denemede pes ederse), bankadaki net tahsilatın defterdekinden farklı olması, yetim `ses_` hesapları, `compensation_failed` workflow'lar. relay outbox'ı `settle_events`'ten beslenecek.
 
-Komutlar: dev DB `wsl -e bash -c 'cd /mnt/d/Personal/settle && docker compose up -d'` (port 55435, settle/settle/settle). Testler Windows'tan: `DATABASE_URL=postgres://settle:settle@127.0.0.1:55435/settle?sslmode=disable go test ./...`. gofmt+vet+race: `wsl -e bash -c 'cd /mnt/d/Personal/settle && ./scripts/verify.sh'` (Windows'ta 64-bit gcc yok, race yalnız Docker'da).
+Komutlar: dev DB `wsl -e bash -c 'cd /mnt/d/Personal/settle && docker compose up -d'` (port 55435, settle/settle/settle). Testler Windows'tan: `DATABASE_URL=postgres://settle:settle@127.0.0.1:55435/settle?sslmode=disable go test ./...`. gofmt+vet+race: `wsl -e bash -c 'cd /mnt/d/Personal/settle && ./scripts/verify.sh'` (Windows'ta 64-bit gcc yok, race yalnız Docker'da; `../quorum` ve `../conveyor` mount edilir). conveyor reposunda git için `git -c safe.directory=D:/Personal/conveyor ...` gerekir (dizin sahibi farklı).
+
+## Aşama 3 (Saga + banka), 2026-10-19
+Alt kararlar (kullanıcı onayı): defter akışı takas hesabı üzerinden; ücret %2, aşağı yuvarlanır (`payment.Fee`, 50 minor altı ücretsiz); kesin red için conveyor'a `Permanent(err)` eklendi (conveyor commit `2fc76a4`); iadede ücret geri verilmez, tüccar bakiyesi yetmezse iade reddedilir. Bu yüzden **tüccar oturuma 1.000,00 krediyle başlar** (`sandbox.Config.MerchantFunds`). Benim varsayılanlarım: banka zaman aşımından sonraki sorgu kesin cevap verir; kayıt yoksa adım backoff ile yeniden dener.
+- go.mod `go 1.27.0` + `toolchain go1.27.2`, `conveyor` (`replace ../conveyor`, modül adı düz `conveyor`).
+- `bank/`: sahte acquirer. Ayrı HTTP API'si var (`POST /charges`, `GET /charges/{id}`, `POST /refunds`, `GET /refunds/{id}`) ve kendi defteri `settle_bank_operations`. Referans idempotency anahtarı işlevi görür: aynı referans farklı içerikle gelirse 409 döner. Her charge'ın en fazla bir onaylı iadesi olabilir (kısmi unique index). Senaryolar: `declined` → `card_declined`, `insufficient_funds`, `bank_slow` (1,5 sn), `bank_timeout` = **işlemi kaydeder ama cevap vermez** (bağlantı `http.ErrAbortHandler` ile kesilir). Yalnız işlemi yaratan istek geciktirilir, tekrarı anında cevaplanır. İade, charge'ın senaryosunu taşır: timeout'lu ödemenin iadesi de ilk seferde cevapsız kalır. cmd'de `-bank-addr 127.0.0.1:8090` (loopback), istemci zaman aşımı `-bank-timeout 3s`.
+- `saga/`: conveyor workflow'ları (kuyruk `settle`, `-workers 16`). Ödeme: `open` (telafi `fail`) → `hold` customer→bank pending (telafi `release` = void) → `charge` (telafi `reverse` = banka iadesi `pay_x:reversal`) → `capture` (post + bank→merchant net + bank→fees, ardından `succeeded`). İade: `open` (telafi `abort`) → `hold` merchant→bank pending (telafi `release`) → `bank` → `complete` (post + bank→customer, `refunded`). Banka iadesi **pivot** adımdır: sonrasındaki `complete` defter reddinde bile retry eder, telafiye geçmez.
+- Transfer ID'leri `ses_x:pay_y:{hold,post,net,fee,void}`. İadeler `ses_x:pay_y:r<N>{hold,post,credit,void}` (N = `settle_payments.refunds`, her iade isteğinde 1 artar). Böylece başarısız bir iadenin void'li hold'u bir sonraki iadeyi bozmaz. Banka referansları: charge için ödeme ID'si, iade için `pay_y:refund<N>`.
+- Kalıcı hata: defter reddi (`exceeds_credits` → `insufficient_funds` / `insufficient_merchant_balance`) ya da banka reddi. Adım önce `failure_code`/`refund_failure_code` yazar, sonra `conveyor.Permanent` döner. Ödemeyi `failed` yapan `fail` telafisi en son çalışır, yani hold'lar önce bırakılır. `fail` ayrıca hold'u bir kez daha idempotent biçimde void eder: yazması etkili olup sonra pes eden bir hold adımına karşı. `abort` iadeyi bitirir: `refund_requested_at` NULL olur, ödeme `succeeded` kalır ve yeniden iade edilebilir.
+- Banka cevap vermezse: zaman çizelgesine `bank_no_answer` yazılır, ardından `Lookup` yapılır. Kayıt varsa sonuç kesindir (`bank_status_checked`). Kayıt yoksa adım hata döner ve retry aynı referansla tekrar gönderir. Her adım idempotent. Zaman çizelgesindeki adımlar retry'da tekrarlanabilir (detayda `attempt N`).
+- Yeni şema (002): `settle_payments.workflow_id/refund_workflow_id/refund_failure_code/refunds`, `settle_bank_operations`. API ödeme JSON'unda `refund_failure_code`, oturum JSON'unda `merchant_starting_funds` ve `fee_percent` var. Oturum silinirken bankanın o oturuma ait kayıtları da silinir. cmd açılışta `conveyor.Migrate`'i de çalıştırır. API workflow'ları yalnız kuyruğa atan ayrı bir conveyor istemcisiyle başlatır. conveyor beklenmedik biçimde durursa süreç kapanır.
+- **Testler** (`saga/saga_test.go`; gerçek Postgres + gerçek conveyor + gerçek 3 düğümlü ledger + HTTP banka):
+  - Her senaryo ve iadeleri, zaman çizelgesi sırası dahil.
+  - Müşterinin parası biterse banka hiç çağrılmaz.
+  - Tüccar bakiyesi yetmezse iade reddedilir; tüccar kazandıktan sonra aynı ödemenin ikinci iadesi başarılı olur.
+  - Zorla kalıcı hata: capture'da (banka iadesi + void + failed) ve iadenin banka adımında (void + refund_failed, ardından yeniden iade başarılı).
+  - **Her adımda çökme matrisi:** 45 nokta (ok/bank_timeout/declined ödemeleri ve iadeleri; her adımın önü, arkası, defter yazısı ile durum değişikliğinin arası). Her noktanın gerçekten tetiklendiği kontrol ediliyor.
+  - **Lider durdurma + worker ölümü:** 32 ödeme ve 10 iade sürerken lider 4 kez durdurulup yeniden başlatılıyor. Worker, biri banka tahsilatından hemen sonra olmak üzere iki adımı yarıda bırakıp öldürülüyor (adımlar context'i dinlemeden donmuş durumda). Yeni worker lease dolunca devralıyor. Testte ≥2 "worker lease expired" ve >0 başarısız deneme zorunlu.
+  - Her testin sonunda `checkBooks`: her oturumda müşteri ve tüccar bakiyesi ödemelerden hesaplananla aynı, pending yok, ücret hesabı toplam ücrete eşit, defterde borç = alacak, her ödeme için bankadaki net tahsilat beklenen değerde (çift tahsilat yok), hiçbir workflow yarım ya da `compensation_failed` değil.
+  - `bank/bank_test.go`: senaryolar, idempotent tekrar, 409, timeout → lookup onaylı → tekrar tek kayıt, 10 eşzamanlı aynı charge → tek kayıt, iade kuralları.
+  - Race temiz (Docker), `-count=3` ile kararlı.
+  - **Mutasyonlar** yakalandı: cevapsız bankayı ret saymak, her denemede yeni banka referansı, her denemede yeni capture transfer ID'si, hold void'lerini kaldırmak, iade ID'lerini numarasız bırakmak.
+  - Elle smoke: gerçek 3 quorum düğümü + `settle.exe` + curl (ok, bank_timeout, declined, timeout'lu ödemenin iadesi; bakiyeler doğru).
 
 ## Aşama 2 (Ödeme API'si), 2026-10-19
 Alt kararlar (kullanıcı onayı): confirm akışı + `"confirm": true` kısayolu; key `settle_test_<32>`, yalnız SHA-256 tutulur; idempotency API key başına, yalnız POST, `method+path+gövde` özeti; oturuma müşteri (10.000,00) + tüccar hesabı, `bank`/`fees` global; hata biçimi `{"error":{type,code,message,param}}`, tutar 1..100.000.000 minor unit.
@@ -39,6 +56,9 @@ Alt kararlar (kullanıcı onayı): confirm akışı + `"confirm": true` kısayol
 - **Testler**: quorum'da ledger birim testleri + deterministik simülasyonda kaos (3/5 düğüm; çökme, bölünme, kayıp, kopya, izole lider, sıkıştırma) + lincheck + her tikte değişmezler + replikalar bayt bayt aynı; varsayılan tohumlarla (50/100/50/50) geçti, QUORUM_SEEDS=500 koşusu da geçti (2026-10-19, ~28 dk; `-timeout 0` şart). Mutasyon denemesi (oturum ayıklama kapalı, ReadIndex'siz okuma) yakalandı. settle'da `TestPaymentsSurviveLeaderStops`: 6 eşzamanlı müşteri hold→capture/release yaparken lider 4 kez durdurulup başlatılıyor; 150 ms denemelerle ~20 yazma belirsiz kalıp yeniden gönderiliyor. Sonuç: çift tahsilat yok, hold sızıntısı yok, bakiyeler beklenen, borç = alacak; her yazmadan sonra başka oturumdan okuma da güncel (linearizable).
 
 ## Bilinen sınırlar
+- conveyor iş/workflow satırları oturum kapanınca silinmiyor, birikiyor. Aşama 6'da ölçülüp temizlik eklenmeli.
+- İade `complete` adımı 200 denemede (RetryMax 30 sn ile ~100 dk) pes ederse telafiler hold'u bırakır ve iade başarısız sayılır. Oysa banka iadeyi yapmıştır. Mutabakat (Aşama 4) bunu yakalamalı.
+- Sahte bankanın `bank_timeout`'u hep "tahsil et, cevap verme" yapar. "İstek bankaya hiç ulaşmadı" yolu (`not received` → yeniden gönder) kodda var, ama yalnız gerçek bir ağ kopukluğunda görülür.
 - rsm oturumları silinmez: settle her açılışta havuz kadar yeni oturum açar (oturum başına onlarca bayt, sorun değil).
 - quorum'un snapshot gönderimi tam snapshot'ı her heartbeat'te yeniden yollar (quorum NOTES). Ledger snapshot'ı purge sayesinde sınırlı kalmalı; Aşama 6'da ölçülecek.
 - Oturum `opening`'de kalırsa (defter yanıt vermedi) süpürücü 1 dk sonra kapatır; zaman aşımına uğramış bir hesap açma komutu purge'dan *sonra* uygulanırsa yetim hesap kalabilir (pratikte çok düşük olasılık; Aşama 4 mutabakatı yetim `ses_` hesaplarını da raporlamalı).

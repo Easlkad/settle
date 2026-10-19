@@ -4,7 +4,9 @@
 //
 // DATABASE_URL names the Postgres database (its search_path picks the
 // schema) and SETTLE_LEDGER_TOKEN is the token the ledger nodes require.
-// Migrations run at start.
+// Migrations, settle's and conveyor's, run at start. The same process runs
+// the payment sagas on conveyor and the sandbox bank, which listens on a
+// loopback address of its own.
 package main
 
 import (
@@ -13,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -21,9 +24,13 @@ import (
 	"syscall"
 	"time"
 
+	"conveyor"
+
 	"github.com/Easlkad/quorum/raft"
 	"github.com/Easlkad/settle/api"
+	"github.com/Easlkad/settle/bank"
 	"github.com/Easlkad/settle/ledger"
+	"github.com/Easlkad/settle/saga"
 	"github.com/Easlkad/settle/sandbox"
 	"github.com/Easlkad/settle/store"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -43,6 +50,9 @@ func run(logger *slog.Logger) error {
 		ledgerFlag = flag.String("ledger", "", "every ledger node as id=url, comma separated")
 		sessions   = flag.Int("ledger-sessions", 8, "concurrent ledger sessions")
 		sweepEvery = flag.Duration("sweep", 30*time.Second, "how often expired sessions are closed")
+		bankAddr   = flag.String("bank-addr", "127.0.0.1:8090", "the sandbox bank's listen address; keep it loopback")
+		bankWait   = flag.Duration("bank-timeout", 3*time.Second, "how long a bank call waits for an answer")
+		workers    = flag.Int("workers", 16, "saga steps run at once")
 	)
 	flag.Parse()
 	nodes, err := parseNodes(*ledgerFlag)
@@ -60,7 +70,37 @@ func run(logger *slog.Logger) error {
 	if err = store.Migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	sb := sandbox.New(store.New(pool), ledger.New(nodes, os.Getenv("SETTLE_LEDGER_TOKEN"), *sessions), sandbox.DefaultConfig, logger)
+	if err = conveyor.Migrate(ctx, pool); err != nil {
+		return fmt.Errorf("migrate conveyor: %w", err)
+	}
+	st := store.New(pool)
+	lc := ledger.New(nodes, os.Getenv("SETTLE_LEDGER_TOKEN"), *sessions)
+	sb := sandbox.New(st, lc, sandbox.DefaultConfig, logger)
+
+	bankLn, err := net.Listen("tcp", *bankAddr)
+	if err != nil {
+		return fmt.Errorf("bank: %w", err)
+	}
+	bankSrv := &http.Server{Handler: bank.NewServer(pool, bank.DefaultConfig).Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go bankSrv.Serve(bankLn)
+	defer bankSrv.Close()
+
+	// The API starts workflows through an enqueue-only client; cc runs them.
+	enqueue, err := conveyor.NewClient(pool, nil, conveyor.Config{Logger: logger})
+	if err != nil {
+		return err
+	}
+	sg := saga.New(enqueue, st, lc, bank.NewClient("http://"+bankLn.Addr().String(), *bankWait), saga.DefaultConfig, logger)
+	var registry conveyor.Workers
+	if err = sg.Register(&registry); err != nil {
+		return err
+	}
+	cc, err := conveyor.NewClient(pool, &registry, conveyor.Config{
+		Queues: map[string]int{saga.Queue: *workers}, RetryBase: 500 * time.Millisecond, RetryMax: 30 * time.Second, Logger: logger,
+	})
+	if err != nil {
+		return err
+	}
 	for {
 		if err = sb.Setup(ctx); err == nil {
 			break
@@ -73,9 +113,19 @@ func run(logger *slog.Logger) error {
 		}
 	}
 	go sb.Run(ctx, *sweepEvery)
+	conveyorDone := make(chan error, 1)
+	go func() {
+		err := cc.Run(ctx)
+		if ctx.Err() == nil {
+			// Payments would stop moving: stop serving them too.
+			logger.Error("conveyor stopped", "err", err)
+			stop()
+		}
+		conveyorDone <- err
+	}()
 
 	mux := http.NewServeMux()
-	mux.Handle("/v1/", api.New(sb, nil, logger))
+	mux.Handle("/v1/", api.New(sb, sg, logger))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
@@ -96,6 +146,11 @@ func run(logger *slog.Logger) error {
 	logger.Info("settle listening", "addr", *addr, "ledger_nodes", len(nodes))
 	if err = srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
+	}
+	// Steps under way get conveyor's shutdown timeout to finish; the rest
+	// are taken up again at the next start.
+	if err = <-conveyorDone; err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("conveyor: %w", err)
 	}
 	return nil
 }

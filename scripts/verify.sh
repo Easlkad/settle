@@ -4,10 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 docker compose up -d --wait
-# quorum is a local replace (../quorum), so its tree is mounted too.
+# quorum and conveyor are local replaces, so their trees are mounted too.
 docker run --rm --network host \
   -v "$PWD:/src/settle" \
   -v "$PWD/../quorum:/src/quorum:ro" \
+  -v "$PWD/../conveyor:/src/conveyor:ro" \
   -v settle_go_mod:/go/pkg/mod \
   -v settle_go_build:/root/.cache/go-build \
   -w /src/settle \

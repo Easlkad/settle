@@ -37,6 +37,11 @@ const (
 	PostPending                = qledger.PostPending
 	VoidPending                = qledger.VoidPending
 
+	ExceedsCredits  = qledger.ExceedsCredits
+	PendingNotFound = qledger.PendingNotFound
+	AlreadyPosted   = qledger.AlreadyPosted
+	AlreadyVoided   = qledger.AlreadyVoided
+
 	LookupAccounts  = qledger.LookupAccounts
 	LookupTransfers = qledger.LookupTransfers
 	ListAccounts    = qledger.ListAccounts

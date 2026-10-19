@@ -45,3 +45,11 @@ func TestRandomString(t *testing.T) {
 		seen[s] = true
 	}
 }
+
+func TestFee(t *testing.T) {
+	for amount, want := range map[int64]int64{1: 0, 49: 0, 50: 1, 99: 1, 100: 2, 12_345: 246, MaxAmount: MaxAmount / 50} {
+		if got := Fee(amount); got != want {
+			t.Errorf("Fee(%d) = %d, want %d", amount, got, want)
+		}
+	}
+}

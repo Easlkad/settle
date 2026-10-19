@@ -66,6 +66,9 @@ type Config struct {
 	MaxPayments int
 	// Funds is what the customer starts with, in minor units.
 	Funds int64
+	// MerchantFunds is what the merchant starts with: refunds are paid
+	// from its balance, and keep the fee.
+	MerchantFunds int64
 	// Grace is how long after expiry a session is closed, and how long an
 	// unfinished one may stay opening.
 	Grace time.Duration
@@ -74,10 +77,11 @@ type Config struct {
 }
 
 // DefaultConfig is the public sandbox's: one hour, 50 payments, 500
-// sessions and 10,000.00 credits.
+// sessions, 10,000.00 credits for the customer and 1,000.00 for the
+// merchant.
 var DefaultConfig = Config{
 	TTL: time.Hour, MaxSessions: 500, MaxPayments: 50, Funds: 10_000 * payment.MinorUnits,
-	Grace: time.Minute, LedgerTimeout: 10 * time.Second,
+	MerchantFunds: 1_000 * payment.MinorUnits, Grace: time.Minute, LedgerTimeout: 10 * time.Second,
 }
 
 type Manager struct {
@@ -114,12 +118,17 @@ func (m *Manager) Open(ctx context.Context) (store.Session, string, error) {
 	}
 	lctx, cancel := context.WithTimeout(ctx, m.LedgerTimeout)
 	defer cancel()
-	cust := CustomerAccount(sess.ID)
-	if _, err = m.ledger.Write(lctx,
+	cust, merch := CustomerAccount(sess.ID), MerchantAccount(sess.ID)
+	events := []ledger.Event{
 		ledger.NewAccount(cust, ledger.DebitsMustNotExceedCredits),
-		ledger.NewAccount(MerchantAccount(sess.ID), ledger.DebitsMustNotExceedCredits),
+		ledger.NewAccount(merch, ledger.DebitsMustNotExceedCredits),
 		ledger.NewTransfer(sess.ID+":fund", BankAccount, cust, uint64(m.Funds), 0, "sandbox funds"),
-	); err != nil {
+	}
+	if m.MerchantFunds > 0 {
+		events = append(events, ledger.NewTransfer(sess.ID+":fund_merchant", BankAccount, merch, uint64(m.MerchantFunds), 0, "sandbox funds"))
+	}
+	if _, err = m.ledger.Write(lctx, events...); err != nil {
+
 		return store.Session{}, "", fmt.Errorf("%w: open accounts: %w", ErrLedger, err)
 	}
 	if err = m.store.ActivateSession(ctx, sess.ID); err != nil {

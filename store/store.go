@@ -67,8 +67,14 @@ type Payment struct {
 	Status            payment.Status `json:"status"`
 	FailureCode       *string        `json:"failure_code"`
 	RefundRequestedAt *time.Time     `json:"refund_requested_at"`
+	RefundFailureCode *string        `json:"refund_failure_code"`
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
+	// The conveyor workflows carrying the payment and its last refund.
+	WorkflowID       *int64 `json:"-"`
+	RefundWorkflowID *int64 `json:"-"`
+	// Refunds asked for so far.
+	Refunds int `json:"-"`
 }
 
 type Step struct {
@@ -236,10 +242,17 @@ func (s *Store) BeginClose(ctx context.Context, id string, grace time.Duration) 
 	return err == nil, err
 }
 
-// DeleteSession removes a closing session and everything it owns.
+// DeleteSession removes a closing session and everything it owns, the
+// sandbox bank's records of its payments included.
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM settle_sessions WHERE id = $1 AND state = 'closing'`, id)
-	return err
+	return s.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM settle_sessions WHERE id = $1 AND state = 'closing'`, id)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM settle_bank_operations WHERE merchant = $1`, id)
+		return err
+	})
 }
 
 // Idempotency
@@ -281,12 +294,13 @@ func SaveIdempotency(ctx context.Context, tx pgx.Tx, sessionID, key string, stat
 
 // Payments
 
-const paymentColumns = `id, session_id, amount, scenario, description, status, failure_code, refund_requested_at, created_at, updated_at`
+const paymentColumns = `id, session_id, amount, scenario, description, status, failure_code, refund_requested_at,
+	refund_failure_code, created_at, updated_at, workflow_id, refund_workflow_id, refunds`
 
 func scanPayment(row pgx.Row) (Payment, error) {
 	p := Payment{Unit: payment.Unit}
 	err := row.Scan(&p.ID, &p.SessionID, &p.Amount, &p.Scenario, &p.Description, &p.Status, &p.FailureCode,
-		&p.RefundRequestedAt, &p.CreatedAt, &p.UpdatedAt)
+		&p.RefundRequestedAt, &p.RefundFailureCode, &p.CreatedAt, &p.UpdatedAt, &p.WorkflowID, &p.RefundWorkflowID, &p.Refunds)
 	return p, notFound(err)
 }
 
@@ -313,6 +327,47 @@ func CreatePayment(ctx context.Context, tx pgx.Tx, sessionID string, amount int6
 func LockPayment(ctx context.Context, tx pgx.Tx, sessionID, id string) (Payment, error) {
 	return scanPayment(tx.QueryRow(ctx, `SELECT `+paymentColumns+` FROM settle_payments
 		WHERE id = $1 AND session_id = $2 FOR UPDATE`, id, sessionID))
+}
+
+// SetWorkflow records the conveyor workflow that carries a payment or, with
+// refund, its refund.
+func SetWorkflow(ctx context.Context, tx pgx.Tx, id string, workflowID int64, refund bool) error {
+	column := "workflow_id"
+	if refund {
+		column = "refund_workflow_id"
+	}
+	_, err := tx.Exec(ctx, `UPDATE settle_payments SET `+column+` = $2 WHERE id = $1`, id, workflowID)
+	return err
+}
+
+// SetFailureCode records why a processing payment is failing, before the
+// saga has undone what it did and marks it failed.
+func SetFailureCode(ctx context.Context, db DB, id, code string) error {
+	_, err := db.Exec(ctx, `UPDATE settle_payments SET failure_code = $2, updated_at = now() WHERE id = $1 AND status = 'processing'`, id, code)
+	return err
+}
+
+// SetRefundFailureCode records why a refund under way is failing.
+func SetRefundFailureCode(ctx context.Context, db DB, id, code string) error {
+	_, err := db.Exec(ctx, `UPDATE settle_payments SET refund_failure_code = $2, updated_at = now()
+		WHERE id = $1 AND status = 'succeeded' AND refund_requested_at IS NOT NULL`, id, code)
+	return err
+}
+
+// EndFailedRefund ends a refund under way that did not happen: the payment
+// stays succeeded, may be refunded again, and keeps the reason, defaultCode
+// if none was recorded. It reports whether a refund was under way.
+func EndFailedRefund(ctx context.Context, tx pgx.Tx, id, defaultCode string) (bool, error) {
+	p, err := scanPayment(tx.QueryRow(ctx, `UPDATE settle_payments
+		SET refund_requested_at = NULL, refund_failure_code = coalesce(refund_failure_code, $2), updated_at = now()
+		WHERE id = $1 AND status = 'succeeded' AND refund_requested_at IS NOT NULL RETURNING `+paymentColumns, id, defaultCode))
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, AddStep(ctx, tx, id, p.Status, "refund_failed", *p.RefundFailureCode)
 }
 
 // Transition moves a payment from one status to the next, records the step
@@ -342,7 +397,8 @@ func Transition(ctx context.Context, tx pgx.Tx, id string, from, to payment.Stat
 
 // RequestRefund marks a succeeded payment as being refunded.
 func RequestRefund(ctx context.Context, tx pgx.Tx, id string) (Payment, error) {
-	p, err := scanPayment(tx.QueryRow(ctx, `UPDATE settle_payments SET refund_requested_at = now(), updated_at = now()
+	p, err := scanPayment(tx.QueryRow(ctx, `UPDATE settle_payments
+		SET refund_requested_at = now(), refund_failure_code = NULL, refunds = refunds + 1, updated_at = now()
 		WHERE id = $1 AND status = 'succeeded' AND refund_requested_at IS NULL RETURNING `+paymentColumns, id))
 	if errors.Is(err, ErrNotFound) {
 		return Payment{}, ErrStaleStatus
@@ -369,7 +425,13 @@ func addEvent(ctx context.Context, tx pgx.Tx, typ string, p Payment) error {
 	return err
 }
 
+// PaymentByID reads a payment, whatever its session.
+func PaymentByID(ctx context.Context, db DB, id string) (Payment, error) {
+	return scanPayment(db.QueryRow(ctx, `SELECT `+paymentColumns+` FROM settle_payments WHERE id = $1`, id))
+}
+
 // Payment reads one of a session's payments.
+
 func (s *Store) Payment(ctx context.Context, sessionID, id string) (Payment, error) {
 	return scanPayment(s.pool.QueryRow(ctx, `SELECT `+paymentColumns+` FROM settle_payments WHERE id = $1 AND session_id = $2`, id, sessionID))
 }

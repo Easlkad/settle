@@ -71,6 +71,14 @@ const (
 	MaxDescribe = 200
 )
 
+// FeePercent is the sandbox's fee on a payment. A refund does not give the
+// fee back.
+const FeePercent = 2
+
+// Fee is the fee on amount, rounded down: payments under 50 minor units
+// pay none.
+func Fee(amount int64) int64 { return amount * FeePercent / 100 }
+
 const idAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 // RandomString returns n characters from [0-9A-Za-z] chosen by crypto/rand.
