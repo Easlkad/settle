@@ -285,6 +285,13 @@ func (s *Store) ActivateSession(ctx context.Context, id string) error {
 	return err
 }
 
+// EndSession ends an active session now, as if it had expired: no request
+// may use it any more, and the sweep closes it once its payments are done.
+func (s *Store) EndSession(ctx context.Context, id string) (Session, error) {
+	return scanSession(s.pool.QueryRow(ctx, `UPDATE settle_sessions SET expires_at = least(expires_at, now())
+		WHERE id = $1 AND state = 'active' RETURNING `+sessionColumns, id))
+}
+
 const sessionColumns = `id, state, payments, created_at, expires_at, webhook_endpoint_id, webhook_mode,
 	coalesce(platform, ''), coalesce(reference, ''), funds, merchant_funds, max_payments`
 

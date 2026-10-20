@@ -184,3 +184,38 @@ func TestPlatformSessionRecovers(t *testing.T) {
 		t.Fatalf("reopen: %d %s", r.status, r.body)
 	}
 }
+
+// A platform ends a session when it is done with it: the session takes no
+// more requests, the sweep closes it as an expired one, and its limit is
+// free again at once.
+func TestPlatformSessionEnds(t *testing.T) {
+	cfg := testConfig()
+	cfg.Grace = 0
+	key := platformKey()
+	e := setupWith(t, cfg, &fakeSaga{}, api.Options{}, func(sb *sandbox.Manager) {
+		sb.Platforms = []sandbox.Platform{{Name: "rush", KeyHash: sandbox.HashKey(key)}}
+		sb.Platform.MaxSessions = 1
+	})
+	ctx := context.Background()
+	r := e.pdo("POST", "/v1/platform/sessions", key, "", "", `{"reference":"sale-1"}`)
+	if r.status != http.StatusCreated {
+		t.Fatalf("open: %d %s", r.status, r.body)
+	}
+	id := r.json(t)["id"].(string)
+	e.want(e.pdo("POST", "/v1/platform/sessions", key, "", "", `{"reference":"sale-2"}`), http.StatusServiceUnavailable, "platform_sessions_full")
+
+	r = e.pdo("POST", "/v1/session/end", key, id, "", "")
+	if r.status != http.StatusOK || r.json(t)["id"] != id {
+		t.Fatalf("end: %d %s", r.status, r.body)
+	}
+	e.want(e.pdo("GET", "/v1/session", key, id, "", ""), http.StatusUnauthorized, "session_expired")
+	e.want(e.pdo("POST", "/v1/session/end", key, id, "", ""), http.StatusUnauthorized, "session_expired")
+	e.want(e.pdo("POST", "/v1/platform/sessions", key, "", "", `{"reference":"sale-1"}`), http.StatusConflict, "session_ended")
+	if n, err := e.sb.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("closed %d: %v", n, err)
+	}
+	e.want(e.pdo("POST", "/v1/session/end", key, id, "", ""), http.StatusNotFound, "session_not_found")
+	if r = e.pdo("POST", "/v1/platform/sessions", key, "", "", `{"reference":"sale-2"}`); r.status != http.StatusCreated {
+		t.Fatalf("open after the end: %d %s", r.status, r.body)
+	}
+}

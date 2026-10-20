@@ -93,6 +93,7 @@ func New(sb *sandbox.Manager, logger *slog.Logger, o Options) http.Handler {
 	route("/v1/sessions", map[string]http.HandlerFunc{"POST": s.limitSessions(s.openSession)})
 	route("/v1/platform/sessions", map[string]http.HandlerFunc{"POST": s.platformAuth(s.openPlatformSession)})
 	route("/v1/session", map[string]http.HandlerFunc{"GET": s.auth(s.getSession)})
+	route("/v1/session/end", map[string]http.HandlerFunc{"POST": s.auth(s.endSession)})
 	route("/v1/payments", map[string]http.HandlerFunc{"GET": s.auth(s.listPayments), "POST": s.auth(s.mutate(s.createPayment))})
 	route("/v1/payments/{id}", map[string]http.HandlerFunc{"GET": s.auth(s.getPayment)})
 	route("/v1/payments/{id}/confirm", map[string]http.HandlerFunc{"POST": s.auth(s.mutate(s.confirmPayment))})
@@ -448,6 +449,22 @@ func (s *server) openPlatformSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) getSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.sessionView(sessionOf(r)))
+}
+
+// endSession ends the session now, as a platform does once its sale is
+// over: the key stops working for it, and the sweep closes it as it would
+// an expired one, once its payments are done.
+func (s *server) endSession(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.store.EndSession(r.Context(), sessionOf(r).ID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, errSessionExpired)
+		return
+	}
+	if err != nil {
+		s.internal(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.sessionView(sess))
 }
 
 // Payments
