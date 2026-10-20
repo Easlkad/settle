@@ -593,18 +593,28 @@ type listView[T any] struct {
 	Data []T `json:"data"`
 }
 
+// pageView is a page of a list; the next starts after the last item.
+type pageView[T any] struct {
+	Data    []T  `json:"data"`
+	HasMore bool `json:"has_more"`
+}
+
 func (s *server) listPayments(w http.ResponseWriter, r *http.Request) {
 	limit, e := limitParam(r, 20, 50)
 	if e != nil {
 		writeError(w, e)
 		return
 	}
-	ps, err := s.store.Payments(r.Context(), sessionOf(r).ID, limit)
+	ps, more, err := s.store.PaymentsPage(r.Context(), sessionOf(r).ID, limit, r.URL.Query().Get("starting_after"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, paramError("invalid_param", "starting_after", "starting_after is not a payment of this session"))
+		return
+	}
 	if err != nil {
 		s.internal(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, listView[store.Payment]{Data: ps})
+	writeJSON(w, http.StatusOK, pageView[store.Payment]{Data: ps, HasMore: more})
 }
 
 // Balance and events

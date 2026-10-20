@@ -238,6 +238,20 @@ func TestPaymentLifecycle(t *testing.T) {
 	if len(list) != 2 || list[0].(map[string]any)["amount"] != 99.0 {
 		t.Fatalf("list: %v", list)
 	}
+	// A page at a time, each starting after the last.
+	newest := list[0].(map[string]any)["id"].(string)
+	page := e.do("GET", "/v1/payments?limit=1", key, "", "").json(t)
+	if data := page["data"].([]any); len(data) != 1 || data[0].(map[string]any)["id"] != newest || page["has_more"] != true {
+		t.Fatalf("first page: %v", page)
+	}
+	page = e.do("GET", "/v1/payments?limit=1&starting_after="+newest, key, "", "").json(t)
+	if data := page["data"].([]any); len(data) != 1 || data[0].(map[string]any)["id"] != pid || page["has_more"] != false {
+		t.Fatalf("second page: %v", page)
+	}
+	if page = e.do("GET", "/v1/payments?starting_after="+pid, key, "", "").json(t); len(page["data"].([]any)) != 0 || page["has_more"] != false {
+		t.Fatalf("after the last: %v", page)
+	}
+	e.want(e.do("GET", "/v1/payments?starting_after=pay_nope", key, "", ""), http.StatusBadRequest, "invalid_param")
 	var types []string
 	events := e.do("GET", "/v1/events", key, "", "").json(t)["data"].([]any)
 	for _, ev := range events {

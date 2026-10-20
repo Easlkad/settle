@@ -554,12 +554,31 @@ func (s *Store) Payment(ctx context.Context, sessionID, id string) (Payment, err
 
 // Payments lists a session's latest payments, newest first.
 func (s *Store) Payments(ctx context.Context, sessionID string, limit int) ([]Payment, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+paymentColumns+` FROM settle_payments WHERE session_id = $1
-		ORDER BY created_at DESC, id DESC LIMIT $2`, sessionID, limit)
-	if err != nil {
-		return nil, err
+	ps, _, err := s.PaymentsPage(ctx, sessionID, limit, "")
+	return ps, err
+}
+
+// PaymentsPage lists up to limit of a session's payments, newest first,
+// starting after the payment with ID after if it is not empty, and tells
+// whether more follow. A payment after that is not the session's is
+// ErrNotFound.
+func (s *Store) PaymentsPage(ctx context.Context, sessionID string, limit int, after string) ([]Payment, bool, error) {
+	if after != "" {
+		if _, err := s.Payment(ctx, sessionID, after); err != nil {
+			return nil, false, err
+		}
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Payment, error) { return scanPayment(row) })
+	rows, err := s.pool.Query(ctx, `SELECT `+paymentColumns+` FROM settle_payments WHERE session_id = $1
+		AND ($3 = '' OR (created_at, id) < (SELECT created_at, id FROM settle_payments WHERE id = $3))
+		ORDER BY created_at DESC, id DESC LIMIT $2`, sessionID, limit+1, after)
+	if err != nil {
+		return nil, false, err
+	}
+	ps, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Payment, error) { return scanPayment(row) })
+	if err != nil || len(ps) <= limit {
+		return ps, false, err
+	}
+	return ps[:limit], true, nil
 }
 
 // Timeline returns a payment's steps, oldest first.
