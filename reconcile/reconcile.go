@@ -24,7 +24,7 @@ import (
 	"strings"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 
 	"github.com/Easlkad/settle/bank"
 	"github.com/Easlkad/settle/ledger"

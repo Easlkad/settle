@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 )
 
 // Cleanup is what the scheduled cleanup removes from conveyor's tables, which

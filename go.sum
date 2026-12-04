@@ -1,3 +1,11 @@
+github.com/Easlkad/conveyor v0.1.0 h1:ZdjluU3xOuNM1T2/WrU4Bopa6uhsXpEgVwJmLL1P7CI=
+github.com/Easlkad/conveyor v0.1.0/go.mod h1:mzmesH7ZudWGvzuYhWq8YslZXsCvLkKCHJXpXvTogoY=
+github.com/Easlkad/quorum v0.1.0 h1:RoMXilvTtczyiTPeBbvD31yM4G/fwkJHuXDJYDZVDv8=
+github.com/Easlkad/quorum v0.1.0/go.mod h1:nXn0mac5AzdyJthEnPDM1Du4tWeS53oec0Qsj5G4ZGA=
+github.com/Easlkad/relay v0.1.0 h1:wBsPrdhx4l5sUIC3rR3hze5M7J9StZyvmqQR2NBKfnQ=
+github.com/Easlkad/relay v0.1.0/go.mod h1:vOcRM0k8e/CSZXavfmOt+YBMMBL0nKHAkurFLAgNHt4=
+github.com/Easlkad/throttle v0.1.0 h1:sTtP6NtYcpO1MIXQML9z0i6bVhkDUZOh3xb0qr3Dwhg=
+github.com/Easlkad/throttle v0.1.0/go.mod h1:hI7znnFW48KzbfFGlFs0CnHthn2tm0xtI/hClRvpCxQ=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=

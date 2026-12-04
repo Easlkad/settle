@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 
 	"github.com/Easlkad/relay/delivery"
 	rstore "github.com/Easlkad/relay/store"

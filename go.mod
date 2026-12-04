@@ -5,10 +5,10 @@ go 1.27.0
 toolchain go1.27.2
 
 require (
-	conveyor v0.0.0
-	github.com/Easlkad/quorum v0.0.0
-	github.com/Easlkad/relay v0.0.0
-	github.com/Easlkad/throttle v0.0.0
+	github.com/Easlkad/conveyor v0.1.0
+	github.com/Easlkad/quorum v0.1.0
+	github.com/Easlkad/relay v0.1.0
+	github.com/Easlkad/throttle v0.1.0
 	github.com/jackc/pgx/v5 v5.11.0
 )
 
@@ -29,11 +29,3 @@ require (
 	golang.org/x/text v0.42.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-replace github.com/Easlkad/quorum => ../quorum
-
-replace conveyor => ../conveyor
-
-replace github.com/Easlkad/relay => ../relay
-
-replace github.com/Easlkad/throttle => ../throttle

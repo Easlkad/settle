@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 
 	"github.com/Easlkad/settle/ledger"
 	"github.com/Easlkad/settle/payment"
